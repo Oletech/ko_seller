@@ -23,6 +23,7 @@ import 'package:kariakoonline_seller/services/marketplace_order_service.dart';
 import 'package:kariakoonline_seller/services/marketplace_product_service.dart';
 import 'package:kariakoonline_seller/services/otp_service.dart';
 import 'package:kariakoonline_seller/services/push_notification_service.dart';
+import 'package:kariakoonline_seller/services/seller_credit_service.dart';
 import 'package:kariakoonline_seller/services/seller_payment_method_service.dart';
 import 'package:kariakoonline_seller/services/seller_profile_service.dart';
 
@@ -53,6 +54,8 @@ void main() {
             MarketplaceProductService(sessionService: sessionService),
         marketplaceOrderService:
             MarketplaceOrderService(sessionService: sessionService),
+        sellerCreditService:
+            SellerCreditService(sessionService: sessionService),
       ),
     );
 

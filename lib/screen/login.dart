@@ -1,13 +1,16 @@
-import 'package:animate_do/animate_do.dart';
 import 'package:flutter/material.dart';
-import 'package:intl_phone_number_input/intl_phone_number_input.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../provider/auth_provider.dart';
+import '../services/otp_service.dart';
 import '../utils/style.dart';
 import 'home.dart';
 import 'verification.dart';
 
+/// Sign-in and sign-up are the same step: a phone number, then a code. A
+/// number we have not seen before becomes a new seller account.
 class LoginScreen extends StatefulWidget {
   static const routeName = '/login';
   const LoginScreen({super.key});
@@ -18,31 +21,48 @@ class LoginScreen extends StatefulWidget {
 
 class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _controller = TextEditingController();
-  final PhoneNumber _initialPhoneNumber =
-      PhoneNumber(isoCode: 'TZ', dialCode: '+255', phoneNumber: '');
-  late PhoneNumber _phoneNumber = _initialPhoneNumber;
+  final FocusNode _focusNode = FocusNode();
   bool _sending = false;
+  String? _error;
+
+  String? get _phoneNumber => normalizeTanzanianMobile(_controller.text);
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) context.read<AuthProvider>().prepareSignIn();
+    });
+  }
 
   @override
   void dispose() {
     _controller.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
+  void _onChanged() {
+    setState(() => _error = null);
+  }
+
   Future<void> _requestOtp() async {
-    final auth = context.read<AuthProvider>();
-    final formatted = _phoneNumber.phoneNumber;
-    if (formatted == null || formatted.length < 8) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Tafadhali ingiza namba sahihi')),
-      );
+    final phoneNumber = _phoneNumber;
+    if (phoneNumber == null) {
+      setState(() {
+        _error = 'Andika namba kamili ya simu, mfano 0712 345 678.';
+      });
       return;
     }
+    final auth = context.read<AuthProvider>();
+    _focusNode.unfocus();
     setState(() {
       _sending = true;
+      _error = null;
     });
     try {
-      final autoVerified = await auth.requestOtp(formatted);
+      final autoVerified = await auth.requestOtp(phoneNumber);
       if (!mounted) return;
       if (autoVerified) {
         // Android verified this device without sending an SMS; there is no
@@ -53,188 +73,252 @@ class _LoginScreenState extends State<LoginScreen> {
         );
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: sellerGreen,
-          content: Text(
-            'Tumetuma OTP kwa namba yako.',
-            style: TextStyle(color: Colors.white),
-          ),
-        ),
-      );
       Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => VerificationScreen(phoneNumber: formatted),
+          builder: (_) => VerificationScreen(phoneNumber: phoneNumber),
         ),
       );
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: sellerRed,
-          content: Text('$error'),
-        ),
-      );
+      setState(() => _error = '$error');
     } finally {
       if (mounted) {
-        setState(() {
-          _sending = false;
-        });
+        setState(() => _sending = false);
       }
     }
   }
 
+  Future<void> _openPrivacyPolicy() async {
+    await launchUrl(
+      Uri.parse(kPrivacyPolicyUrl),
+      mode: LaunchMode.externalApplication,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.of(context).size;
+    final ready = _phoneNumber != null;
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const SizedBox(height: 24),
-              FadeInDown(
-                child: SizedBox(
-                  height: size.height * 0.25,
-                  child: Image.asset('assets/images/seller-login.jpg'),
-                ),
-              ),
-              const SizedBox(height: 16),
-              FadeInDown(
-                delay: const Duration(milliseconds: 100),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: sellerGreen.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text.rich(
-                    TextSpan(
-                      text: 'Kariakoonline',
-                      style: TextStyle(
-                        color: sellerGreen,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.2,
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 8),
+                      const _Wordmark(),
+                      const SizedBox(height: 40),
+                      const Text(
+                        'Karibu',
+                        style: TextStyle(
+                          fontSize: 30,
+                          fontWeight: FontWeight.w800,
+                          color: sellerBlack,
+                          height: 1.1,
+                        ),
                       ),
-                      children: const [
-                        TextSpan(
-                          text: ' Seller',
-                          style: TextStyle(
-                            fontFamily: 'Fascinate-Regular',
+                      const SizedBox(height: 8),
+                      Text(
+                        'Weka namba yako ya simu ili kuingia au kufungua duka.',
+                        style: TextStyle(
+                          fontSize: 16,
+                          height: 1.4,
+                          color: Colors.grey.shade700,
+                        ),
+                      ),
+                      const SizedBox(height: 28),
+                      _PhoneField(
+                        controller: _controller,
+                        focusNode: _focusNode,
+                        hasError: _error != null,
+                        enabled: !_sending,
+                        onSubmitted: _requestOtp,
+                      ),
+                      const SizedBox(height: 10),
+                      if (_error != null)
+                        Text(
+                          _error!,
+                          style: const TextStyle(
                             color: sellerRed,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.2,
+                            fontSize: 14,
+                            height: 1.35,
+                          ),
+                        )
+                      else
+                        Text(
+                          'Tutakutumia msimbo kwa SMS.',
+                          style: TextStyle(
+                            color: Colors.grey.shade600,
+                            fontSize: 14,
                           ),
                         ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(height: 18),
-              FadeInDown(
-                delay: const Duration(milliseconds: 150),
-                child: const Text(
-                  'Ingia kwa namba ya simu',
-                  style: TextStyle(
-                    fontFamily: 'Impact',
-                    fontSize: 30,
-                    color: sellerGreen,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-              ),
-              const SizedBox(height: 8),
-              FadeInDown(
-                delay: const Duration(milliseconds: 250),
-                child: Text(
-                  'Weka namba yako ya muuzaji ili upokee msimbo wa uthibitisho (OTP).\n'
-                  'Tunatumia uthibitisho huu kulinda akaunti, oda, na malipo ya duka lako.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Colors.grey.shade600,
-                    fontSize: 15,
-                    height: 1.5,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 32),
-              FadeInDown(
-                delay: const Duration(milliseconds: 350),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  height: 72,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.grey.shade300),
-                  ),
-                  child: InternationalPhoneNumberInput(
-                    onInputChanged: (value) => _phoneNumber = value,
-                    initialValue: _initialPhoneNumber,
-                    selectorConfig: const SelectorConfig(
-                      selectorType: PhoneInputSelectorType.BOTTOM_SHEET,
-                    ),
-                    textFieldController: _controller,
-                    formatInput: false,
-                    selectorTextStyle: const TextStyle(
-                      fontSize: 16,
-                      color: sellerBlack,
-                    ),
+              SizedBox(
+                height: 56,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: sellerGreen,
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.grey.shade300,
+                    disabledForegroundColor: Colors.grey.shade600,
                     textStyle: const TextStyle(
-                      fontSize: 16,
-                      color: sellerBlack,
+                      fontFamily: 'Muli',
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
                     ),
-                    inputDecoration: const InputDecoration(
-                      border: InputBorder.none,
-                      hintText: 'Phone Number',
-                      isDense: true,
-                      contentPadding: EdgeInsets.symmetric(vertical: 14),
-                      hintStyle: TextStyle(
-                        fontSize: 16,
-                        height: 1.0,
-                        color: Color(0xFF757575),
-                      ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
                     ),
                   ),
+                  onPressed: (_sending || !ready) ? null : _requestOtp,
+                  child: _sending
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.4,
+                            valueColor:
+                                AlwaysStoppedAnimation<Color>(sellerGreen),
+                          ),
+                        )
+                      : const Text('Endelea'),
                 ),
               ),
-              const SizedBox(height: 32),
-              FadeInDown(
-                delay: const Duration(milliseconds: 450),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: sellerRed,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    onPressed: _sending ? null : _requestOtp,
-                    child: _sending
-                        ? const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              valueColor:
-                                  AlwaysStoppedAnimation<Color>(Colors.white),
-                            ),
-                          )
-                        : const Text('Tuma Msimbo wa OTP'),
-                  ),
+              const SizedBox(height: 4),
+              TextButton(
+                onPressed: _openPrivacyPolicy,
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.grey.shade600,
+                  textStyle: const TextStyle(fontFamily: 'Muli', fontSize: 13),
                 ),
-              )
+                child: const Text('Sera ya Faragha'),
+              ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _Wordmark extends StatelessWidget {
+  const _Wordmark();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Text.rich(
+      TextSpan(
+        text: 'Kariakoonline',
+        style: TextStyle(
+          color: sellerGreen,
+          fontSize: 18,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.2,
+        ),
+        children: [
+          TextSpan(
+            text: ' Seller',
+            style: TextStyle(
+              fontFamily: 'Fascinate-Regular',
+              color: sellerRed,
+              fontWeight: FontWeight.w400,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One field with a fixed +255 prefix. There is no country picker because SMS
+/// codes are only sent to Tanzanian numbers; a picker would offer choices that
+/// cannot work.
+class _PhoneField extends StatelessWidget {
+  const _PhoneField({
+    required this.controller,
+    required this.focusNode,
+    required this.hasError,
+    required this.enabled,
+    required this.onSubmitted,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final bool hasError;
+  final bool enabled;
+  final VoidCallback onSubmitted;
+
+  @override
+  Widget build(BuildContext context) {
+    final borderColor = hasError ? sellerRed : Colors.grey.shade400;
+    return Container(
+      height: 64,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor, width: hasError ? 1.6 : 1.2),
+      ),
+      child: Row(
+        children: [
+          const SizedBox(width: 16),
+          const Text('🇹🇿', style: TextStyle(fontSize: 22)),
+          const SizedBox(width: 8),
+          const Text(
+            '+255',
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+              color: sellerBlack,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Container(width: 1, height: 28, color: Colors.grey.shade300),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Semantics(
+              label: 'Namba ya simu',
+              child: TextField(
+                controller: controller,
+                focusNode: focusNode,
+                enabled: enabled,
+                autofocus: true,
+                keyboardType: TextInputType.phone,
+                textInputAction: TextInputAction.done,
+                autofillHints: const [AutofillHints.telephoneNumberNational],
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]')),
+                  LengthLimitingTextInputFormatter(16),
+                ],
+                onSubmitted: (_) => onSubmitted(),
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.6,
+                  color: sellerBlack,
+                ),
+                decoration: InputDecoration(
+                  border: InputBorder.none,
+                  isCollapsed: true,
+                  hintText: '712 345 678',
+                  hintStyle: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w500,
+                    color: Colors.grey.shade400,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+        ],
       ),
     );
   }

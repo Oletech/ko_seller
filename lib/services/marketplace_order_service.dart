@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:flutter/foundation.dart';
 
 import '../model/escrow_payment.dart';
 import '../model/order_item.dart';
@@ -16,6 +17,99 @@ class MarketplaceOrderException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// Raised when a direct order cannot be accepted because the seller's prepaid
+/// credit does not cover the commission.
+class InsufficientCreditException extends MarketplaceOrderException {
+  const InsufficientCreditException({
+    required this.required,
+    required this.balance,
+  }) : super('Salio halitoshi kukubali oda hii.');
+
+  /// Commission needed to accept the order, in TZS.
+  final double required;
+
+  /// What the seller has now.
+  final double balance;
+
+  double get shortBy => (required - balance).clamp(0, double.infinity);
+}
+
+/// Turns a refused callable into a message a seller can act on. Reasons the
+/// backend names in `details.reason` come first, then the error code, then
+/// the backend's own message, then [fallback].
+MarketplaceOrderException marketplaceOrderError({
+  required String code,
+  String? message,
+  Object? details,
+  required String fallback,
+}) {
+  final reason = details is Map ? '${details['reason'] ?? ''}' : '';
+  switch (reason) {
+    case 'owe_limit_reached':
+      // The store owes Kariakoonline the limit or more in fees.
+      return const MarketplaceOrderException(
+        'Umefika kikomo cha ada unazodaiwa. Lipa Kariakoonline ili ukubali oda hii.',
+      );
+    case 'no_proof_waiting':
+      return const MarketplaceOrderException(
+        'Hakuna malipo yanayosubiri jibu lako kwenye oda hii. Huenda tayari umeyajibu.',
+      );
+    // A direct order with money in play cannot be cancelled by the store
+    // (`directPaymentLock` in the backend).
+    case 'payment_submitted':
+      return const MarketplaceOrderException(
+        'Mnunuzi ametuma uthibitisho wa malipo. Jibu kwanza: "Nimepokea malipo" au "Sijapokea".',
+      );
+    case 'paid':
+      return const MarketplaceOrderException(
+        'Umethibitisha kupokea malipo ya oda hii, kwa hiyo haiwezi kufutwa. Kama kuna tatizo, ripoti tatizo.',
+      );
+    case 'dispute_open':
+      return const MarketplaceOrderException(
+        'Kuna tatizo lililoripotiwa kwenye oda hii. Kariakoonline itawasiliana nawe.',
+      );
+    case 'not_accepted':
+      return const MarketplaceOrderException(
+        'Oda hii bado haijakubaliwa. Ikubali au ikatae kwanza.',
+      );
+    // "Baadhi ya bidhaa hazipo" (`proposeOrderItemChange`), and accepting
+    // while the buyer has not answered it.
+    case 'not_pending':
+      return const MarketplaceOrderException(
+        'Oda hii haisubiri tena jibu lako (imekubaliwa, imekataliwa au imefutwa).',
+      );
+    case 'change_open':
+      return const MarketplaceOrderException(
+        'Unasubiri jibu la mnunuzi kuhusu bidhaa zisizopatikana. Akijibu, oda itaendelea.',
+      );
+    case 'remove_all':
+      return const MarketplaceOrderException(
+        'Ukikosa bidhaa zote, kataa oda.',
+      );
+    case 'bad_lines':
+      return const MarketplaceOrderException(
+        'Bidhaa ulizochagua hazilingani na oda hii. Funga kisha jaribu tena.',
+      );
+  }
+  switch (code) {
+    case 'permission-denied':
+      return const MarketplaceOrderException(
+        'Oda hii si ya duka lako, au huna ruhusa ya kuibadilisha.',
+      );
+    case 'unauthenticated':
+      return const MarketplaceOrderException(
+        'Muda wa kuingia umeisha. Toka kisha uingie tena.',
+      );
+    case 'unavailable':
+    case 'deadline-exceeded':
+      return const MarketplaceOrderException(
+        'Hakuna mtandao. Angalia intaneti yako kisha jaribu tena.',
+      );
+  }
+  final text = message?.trim() ?? '';
+  return MarketplaceOrderException(text.isEmpty ? '$fallback ($code)' : text);
 }
 
 /// Reads seller order projections (`seller_orders/{sellerId}/orders/*`, written
@@ -114,6 +208,180 @@ class MarketplaceOrderService {
     return _callReturnReview(orderDocumentId, 'reject', note);
   }
 
+  // ------------------------------------------------- direct (prepaid credit)
+
+  /// Accepts a direct order. The backend takes the commission from the
+  /// seller's credit in the same step and only then releases the buyer's
+  /// contact details. Throws [InsufficientCreditException] when the credit
+  /// does not cover it.
+  Future<void> acceptOrder(String orderDocumentId) async {
+    await _sessionService.ensureSignedIn();
+    try {
+      await _functions
+          .httpsCallable('acceptSellerOrder')
+          .call<dynamic>({'orderId': orderDocumentId});
+    } on FirebaseFunctionsException catch (error) {
+      final details = error.details;
+      if (details is Map && details['reason'] == 'insufficient_credit') {
+        throw InsufficientCreditException(
+          required: _asDouble(details['required']),
+          balance: _asDouble(details['balance']),
+        );
+      }
+      if (details is Map &&
+          (details['reason'] == 'owe_limit_reached' ||
+              details['reason'] == 'change_open' ||
+              details['reason'] == 'not_pending')) {
+        throw marketplaceOrderError(
+          code: error.code,
+          message: error.message,
+          details: details,
+          fallback: 'Imeshindikana kukubali oda',
+        );
+      }
+      final message = error.message?.trim();
+      throw MarketplaceOrderException(
+        message == null || message.isEmpty
+            ? 'Imeshindikana kukubali oda (${error.code}).'
+            : message,
+      );
+    } on FirebaseSessionException catch (error) {
+      throw MarketplaceOrderException(error.message);
+    } on MarketplaceOrderException {
+      rethrow;
+    } catch (_) {
+      throw const MarketplaceOrderException(
+        'Hakuna mtandao. Angalia intaneti yako kisha jaribu tena.',
+      );
+    }
+  }
+
+  /// Turns an order down, or cancels one that was accepted but did not end in
+  /// a sale. After acceptance a [reason] is required and the backend files a
+  /// request for staff to return the commission.
+  /// Refused with `payment_submitted`, `paid` or `dispute_open` once money is
+  /// in play (see [SellerOrder.cancelLock]).
+  Future<void> declineOrder(String orderDocumentId, {String reason = ''}) {
+    return _callMapped(
+      'declineSellerOrder',
+      {
+        'orderId': orderDocumentId,
+        if (reason.trim().isNotEmpty) 'reason': reason.trim(),
+      },
+      fallback: 'Imeshindikana kufuta oda',
+    );
+  }
+
+  /// Asks staff to return the commission on an order somebody else cancelled
+  /// after this seller had paid it.
+  Future<void> requestCommissionBack(
+    String orderDocumentId, {
+    required String reason,
+  }) {
+    return _callMapped(
+      'requestCommissionReversal',
+      {
+        'orderId': orderDocumentId,
+        'reason': reason.trim(),
+      },
+      fallback: 'Imeshindikana kutuma ombi',
+    );
+  }
+
+  /// Tells Kariakoonline something is wrong with an accepted direct order
+  /// (`reportOrderProblem`, [reason] at least 5 characters). Opens a problem
+  /// report on the order, or adds to the one already open; staff settle it.
+  Future<void> reportProblem(String orderDocumentId, {required String reason}) {
+    return _callMapped(
+      'reportOrderProblem',
+      {
+        'orderId': orderDocumentId,
+        'reason': reason.trim(),
+      },
+      fallback: 'Imeshindikana kutuma ripoti',
+    );
+  }
+
+  /// "Baadhi ya bidhaa hazipo": proposes taking [removeLines] (indexes into
+  /// the order's `products`) off a direct order that waits for this store.
+  /// The buyer then agrees (the order is accepted with the rest) or cancels.
+  /// Refused with `not_pending`, `change_open`, `remove_all` or `bad_lines`.
+  Future<void> proposeItemChange(
+    String orderDocumentId, {
+    required List<int> removeLines,
+    String note = '',
+  }) {
+    final trimmed = note.trim();
+    return _callMapped(
+      'proposeOrderItemChange',
+      {
+        'orderId': orderDocumentId,
+        'removeLines': removeLines,
+        if (trimmed.isNotEmpty)
+          'note': trimmed.length > 300 ? trimmed.substring(0, 300) : trimmed,
+      },
+      fallback: 'Imeshindikana kutuma kwa mnunuzi',
+    );
+  }
+
+  /// Like [_call], but a refusal becomes a Swahili message through
+  /// [marketplaceOrderError].
+  Future<void> _callMapped(
+    String name,
+    Map<String, dynamic> data, {
+    required String fallback,
+  }) async {
+    try {
+      await _sessionService.ensureSignedIn();
+      await _functions.httpsCallable(name).call<dynamic>(data);
+    } on FirebaseFunctionsException catch (error) {
+      throw marketplaceOrderError(
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        fallback: fallback,
+      );
+    } on FirebaseSessionException catch (error) {
+      throw MarketplaceOrderException(error.message);
+    } catch (_) {
+      throw const MarketplaceOrderException(
+        'Hakuna mtandao. Angalia intaneti yako kisha jaribu tena.',
+      );
+    }
+  }
+
+  /// The seller's answer to a buyer's proof of payment on a direct order.
+  /// `received: true` marks the order paid to the seller; `false` sends the
+  /// buyer [note] (required, at least 3 characters) and asks them to try
+  /// again. Refused with `no_proof_waiting` unless a proof is waiting.
+  Future<void> confirmPayment(
+    String orderDocumentId, {
+    required bool received,
+    String note = '',
+  }) async {
+    try {
+      await _sessionService.ensureSignedIn();
+      await _functions.httpsCallable('confirmOrderPayment').call<dynamic>({
+        'orderId': orderDocumentId,
+        'received': received,
+        'note': note.trim(),
+      });
+    } on FirebaseFunctionsException catch (error) {
+      throw marketplaceOrderError(
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        fallback: 'Imeshindikana kutuma jibu lako',
+      );
+    } on FirebaseSessionException catch (error) {
+      throw MarketplaceOrderException(error.message);
+    } catch (_) {
+      throw const MarketplaceOrderException(
+        'Hakuna mtandao. Angalia intaneti yako kisha jaribu tena.',
+      );
+    }
+  }
+
   Future<void> _callFulfillment(
     String orderDocumentId,
     String action, {
@@ -169,33 +437,51 @@ class MarketplaceOrderService {
     final results = <SellerOrder>[];
 
     for (final doc in docs) {
-      final data = doc.data();
-      final orderData = _firstMap([data['rawOrder']]);
-      final item = _firstMap([data['rawItem']]);
-      if (orderData.isEmpty || item.isEmpty) {
-        continue;
-      }
-
-      final orderDocumentId = _firstNonEmpty([
-        '${data['orderDocumentId'] ?? ''}',
-        '${orderData['id'] ?? ''}',
-      ]);
-      if (orderDocumentId.isEmpty) {
-        continue;
-      }
-
-      orderData['id'] = orderDocumentId;
-      results.add(_toSellerOrder(
-        orderDocumentId: orderDocumentId,
-        orderData: orderData,
-        item: item,
-        projectionSellerId: '${data['sellerId'] ?? ''}'.trim(),
-        seller: seller,
-      ));
+      final order = orderFromProjection(doc.data(), seller: seller);
+      if (order != null) results.add(order);
     }
 
     results.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     return results;
+  }
+
+  /// One `seller_orders/{sellerId}/orders/*` document as the app sees it, or
+  /// null when it carries no order or no item.
+  @visibleForTesting
+  SellerOrder? orderFromProjection(
+    Map<String, dynamic> data, {
+    required SellerProfile seller,
+  }) {
+    // Copy: the map from Firestore must not be changed in place.
+    final orderData = Map<String, dynamic>.of(_firstMap([data['rawOrder']]));
+    final item = _firstMap([data['rawItem']]);
+    if (orderData.isEmpty || item.isEmpty) {
+      return null;
+    }
+
+    final orderDocumentId = _firstNonEmpty([
+      '${data['orderDocumentId'] ?? ''}',
+      '${orderData['id'] ?? ''}',
+    ]);
+    if (orderDocumentId.isEmpty) {
+      return null;
+    }
+
+    orderData['id'] = orderDocumentId;
+    // The order is copied whole into `rawOrder`; take the item change from
+    // the projection itself too, in case it is carried there.
+    for (final key in const ['itemChange', 'removedProducts']) {
+      if (orderData[key] == null && data[key] != null) {
+        orderData[key] = data[key];
+      }
+    }
+    return _toSellerOrder(
+      orderDocumentId: orderDocumentId,
+      orderData: orderData,
+      item: item,
+      projectionSellerId: '${data['sellerId'] ?? ''}'.trim(),
+      seller: seller,
+    );
   }
 
   SellerOrder _toSellerOrder({
@@ -297,7 +583,48 @@ class MarketplaceOrderService {
       paymentExpiresAt: _tryDateTime(orderData['paymentExpiresAt']),
       hasUnreadUpdates: false,
       isPaid: paid,
+      isDirect: _isDirect(orderData),
+      acceptance: '${orderData['sellerAcceptanceStatus'] ?? ''}'.trim(),
+      commission: _asDouble(orderData['commissionAmount']),
+      commissionStatus: '${orderData['commissionStatus'] ?? ''}'.trim(),
+      acceptBy: _tryDateTime(orderData['sellerAcceptBy']),
+      cancelledBy: '${orderData['cancelledBy'] ?? ''}'.trim(),
+      amountToCollect: _asDouble(orderData['amount'], fallback: escrowAmount),
+      paymentStatus: '${orderData['paymentStatus'] ?? ''}'.trim(),
+      disputeStatus: '${orderData['disputeStatus'] ?? ''}'.trim(),
+      disputeOpenedBy: '${orderData['disputeOpenedBy'] ?? ''}'.trim(),
+      disputeReason: '${orderData['disputeReason'] ?? ''}'.trim(),
+      problemReports: _problemReports(orderData['problemReports']),
+      disputeResolutionNote:
+          '${orderData['disputeResolutionNote'] ?? ''}'.trim(),
+      lines: OrderLine.listFrom(orderData['products']),
+      itemChange: OrderItemChange.fromMap(
+        orderData['itemChange'],
+        parseDate: _tryDateTime,
+      ),
+      removedProducts: OrderLine.listFrom(
+        orderData['removedProducts'],
+      ),
     );
+  }
+
+  List<OrderProblemReport> _problemReports(dynamic raw) {
+    if (raw is! List) return const [];
+    final reports = raw
+        .whereType<Map>()
+        .map((entry) => OrderProblemReport(
+              by: '${entry['by'] ?? ''}'.trim(),
+              reason: '${entry['reason'] ?? ''}'.trim(),
+              at: _tryDateTime(entry['at']),
+            ))
+        .where((report) => report.reason.isNotEmpty)
+        .toList();
+    // arrayUnion keeps insertion order, but sort in case it did not.
+    reports.sort((a, b) {
+      if (a.at == null || b.at == null) return 0;
+      return a.at!.compareTo(b.at!);
+    });
+    return reports;
   }
 
   List<OrderTimelineEntry> _buildTimeline(
@@ -343,7 +670,8 @@ class MarketplaceOrderService {
           orderData,
           ['deliveryStatus', 'orderCollected', 'timeCollected'],
         );
-    if (packedAt != null || status.index >= OrderStatus.preparingShipment.index &&
+    if (packedAt != null ||
+        status.index >= OrderStatus.preparingShipment.index &&
             status != OrderStatus.disputed &&
             status != OrderStatus.cancelled) {
       timeline.add(
@@ -513,6 +841,24 @@ class MarketplaceOrderService {
         orderData['orderRefund'] == true) {
       return OrderStatus.disputed;
     }
+    if (_isDirect(orderData)) {
+      // No escrow: the buyer pays this seller on handover. The existing
+      // statuses are reused so the rest of the app keeps working; the wording
+      // for these orders comes from the direct-order screens, not from the
+      // escrow labels.
+      if ('${orderData['sellerAcceptanceStatus'] ?? ''}' != 'accepted') {
+        return OrderStatus.awaitingPayment;
+      }
+      switch (fulfillment) {
+        case 'delivered':
+          return OrderStatus.completed;
+        case 'intransit':
+          return OrderStatus.outForDelivery;
+        case 'packed':
+          return OrderStatus.preparingShipment;
+      }
+      return OrderStatus.escrowFunded;
+    }
     if (!_hasPaymentConfirmed(orderData)) {
       return OrderStatus.awaitingPayment;
     }
@@ -539,6 +885,9 @@ class MarketplaceOrderService {
     }
     return OrderStatus.escrowFunded;
   }
+
+  bool _isDirect(Map<String, dynamic> orderData) =>
+      '${orderData['checkoutMode'] ?? ''}'.trim() == 'direct';
 
   EscrowState _statusToEscrow(OrderStatus status) {
     switch (status) {
@@ -593,7 +942,8 @@ class MarketplaceOrderService {
     return raw
         .whereType<Map>()
         .map((entry) => entry.map((key, value) => MapEntry('$key', value)))
-        .where((entry) => '${entry['location'] ?? ''}'.trim().isNotEmpty &&
+        .where((entry) =>
+            '${entry['location'] ?? ''}'.trim().isNotEmpty &&
             '${entry['location']}' != 'null')
         .toList(growable: false);
   }
@@ -616,12 +966,21 @@ class MarketplaceOrderService {
   }
 
   String _buildShippingAddress(Map<String, dynamic> orderData) {
-    for (final key in ['deliveryAddress', 'shippingAddress', 'billingAddress']) {
+    for (final key in [
+      'deliveryAddress',
+      'shippingAddress',
+      'billingAddress'
+    ]) {
       final address = orderData[key];
       if (address is Map) {
         final parts = address.entries
-            .where((entry) => !{'phone', 'phoneNumber', 'email', 'name', 'fname'}
-                .contains('${entry.key}'))
+            .where((entry) => !{
+                  'phone',
+                  'phoneNumber',
+                  'email',
+                  'name',
+                  'fname'
+                }.contains('${entry.key}'))
             .map((entry) => '${entry.value}'.trim())
             .where((value) => value.isNotEmpty && value != 'null')
             .toList();
@@ -639,7 +998,11 @@ class MarketplaceOrderService {
   }
 
   String _extractPhone(Map<String, dynamic> orderData) {
-    for (final key in ['deliveryAddress', 'shippingAddress', 'billingAddress']) {
+    for (final key in [
+      'deliveryAddress',
+      'shippingAddress',
+      'billingAddress'
+    ]) {
       final address = orderData[key];
       if (address is Map) {
         final phone = _firstNonEmpty([
@@ -726,7 +1089,7 @@ class MarketplaceOrderService {
         _tryDateTime(orderData['escrowHeldAt']);
     final rejected = _normalize(orderData['paymentStatus']) == 'expired';
 
-    return OrderProof(
+    final escrowProof = OrderProof(
       label: 'Payment proof',
       status: paid
           ? OrderProofStatus.verified
@@ -739,6 +1102,48 @@ class MarketplaceOrderService {
       submittedAt: _tryDateTime(orderData['paymentInitiatedAt']),
       verifiedAt: verifiedAt,
     );
+    if (!_isDirect(orderData)) return escrowProof;
+
+    // Direct order: the buyer paid this seller and sent an SMS and/or a
+    // receipt photo; the seller confirms or rejects it (`confirmOrderPayment`).
+    final proofStatus = _normalize(raw['status']);
+    final status = switch (proofStatus) {
+      'submitted' => OrderProofStatus.submitted,
+      'confirmed' => OrderProofStatus.verified,
+      'rejected' => OrderProofStatus.rejected,
+      // No proof: paid only when the seller said so by marking it delivered.
+      _ => paid ? OrderProofStatus.verified : OrderProofStatus.missing,
+    };
+    final matches = raw['amountMatches'];
+    return OrderProof(
+      label: 'Payment proof',
+      status: status,
+      reference: _firstNonEmpty(['${raw['reference'] ?? ''}']),
+      note: _firstNonEmpty(['${raw['note'] ?? ''}']),
+      assetUrl: _firstNonEmpty([
+        '${raw['imageUrl'] ?? ''}',
+        '${raw['url'] ?? ''}',
+      ]),
+      submittedAt: _tryDateTime(raw['submittedAt']),
+      verifiedAt: status == OrderProofStatus.verified
+          ? (_tryDateTime(raw['reviewedAt']) ?? verifiedAt)
+          : null,
+      smsText: _firstNonEmpty(['${raw['smsText'] ?? ''}']),
+      amountClaimed: _tryDouble(raw['amountClaimed']),
+      amountDue: _tryDouble(raw['amountDue']),
+      amountMatches: matches is bool ? matches : null,
+      duplicateOrderNumber:
+          _firstNonEmpty(['${raw['duplicateOrderNumber'] ?? ''}']),
+      method: _firstNonEmpty(['${raw['method'] ?? ''}']),
+      sellerNote: _firstNonEmpty(['${raw['sellerNote'] ?? ''}']),
+      submissionCount: _asInt(raw['submissionCount']),
+    );
+  }
+
+  double? _tryDouble(dynamic value) {
+    if (value == null) return null;
+    if (value is num) return value.toDouble();
+    return double.tryParse('$value');
   }
 
   OrderProof _buildDeliveryProof(

@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'firebase_options.dart';
 import 'provider/auth_provider.dart';
+import 'provider/credit_provider.dart';
 import 'provider/notification_provider.dart';
 import 'provider/order_provider.dart';
 import 'provider/product_provider.dart';
@@ -17,6 +18,7 @@ import 'services/marketplace_order_service.dart';
 import 'services/marketplace_product_service.dart';
 import 'services/otp_service.dart';
 import 'services/push_notification_service.dart';
+import 'services/seller_credit_service.dart';
 import 'services/seller_payment_method_service.dart';
 import 'services/seller_profile_service.dart';
 import 'utils/route.dart';
@@ -61,6 +63,8 @@ void main() async {
       MarketplaceProductService(sessionService: sessionService);
   final marketplaceOrderService =
       MarketplaceOrderService(sessionService: sessionService);
+  final sellerCreditService =
+      SellerCreditService(sessionService: sessionService);
 
   runApp(
     KariakooSellerApp(
@@ -72,6 +76,7 @@ void main() async {
       sellerPaymentMethodService: sellerPaymentMethodService,
       marketplaceProductService: marketplaceProductService,
       marketplaceOrderService: marketplaceOrderService,
+      sellerCreditService: sellerCreditService,
     ),
   );
 }
@@ -87,6 +92,7 @@ class KariakooSellerApp extends StatelessWidget {
     required this.sellerPaymentMethodService,
     required this.marketplaceProductService,
     required this.marketplaceOrderService,
+    required this.sellerCreditService,
   });
 
   final LocalStorageService storage;
@@ -97,6 +103,7 @@ class KariakooSellerApp extends StatelessWidget {
   final SellerPaymentMethodService sellerPaymentMethodService;
   final MarketplaceProductService marketplaceProductService;
   final MarketplaceOrderService marketplaceOrderService;
+  final SellerCreditService sellerCreditService;
 
   @override
   Widget build(BuildContext context) {
@@ -117,6 +124,15 @@ class KariakooSellerApp extends StatelessWidget {
             storage: storage,
             pushNotificationService: pushNotificationService,
           ),
+        ),
+        ChangeNotifierProxyProvider<AuthProvider, CreditProvider>(
+          create: (_) => CreditProvider(service: sellerCreditService),
+          update: (_, auth, previous) {
+            final provider =
+                previous ?? CreditProvider(service: sellerCreditService);
+            provider.bindSeller(auth.isAuthenticated ? auth.profile : null);
+            return provider;
+          },
         ),
         ChangeNotifierProxyProvider<AuthProvider, ProductProvider>(
           create: (_) => ProductProvider(

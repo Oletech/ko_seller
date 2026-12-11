@@ -18,3 +18,8 @@ Two things about this app in particular:
   `sellerId`. Firestore checks rules against the query, and the rule for
   `seller_orders/{sellerId}/orders/*` keys off `sellerOwnerUid`. The same
   applies to `seller_payment_method`, which must be queried by `ownerUid`.
+- Direct orders (`checkoutMode: 'direct'`) are accepted, declined and have
+  their commission disputed through `acceptSellerOrder`, `declineSellerOrder`
+  and `requestCommissionReversal`. The prepaid wallet (`seller_credit`) is
+  read-only for clients and is queried by `sellerOwnerUid` like everything
+  else. See PLAYBOOK.md §9.

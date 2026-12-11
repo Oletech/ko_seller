@@ -108,6 +108,12 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Called when the sign-in screen opens, so the first "send code" tap is not
+  /// slowed down by loading the reCAPTCHA configuration.
+  void prepareSignIn() {
+    unawaited(_otpService.warmUp());
+  }
+
   /// Returns true when Android verified the device outright and the seller is
   /// already signed in, so the caller must skip the code screen.
   Future<bool> requestOtp(String phoneNumber) async {

@@ -17,6 +17,7 @@ import '../model/product_item.dart';
 import '../model/sales_record.dart';
 import '../model/seller_payout.dart';
 import '../provider/auth_provider.dart';
+import '../provider/credit_provider.dart';
 import '../provider/notification_provider.dart';
 import '../provider/order_provider.dart';
 import '../provider/product_provider.dart';
@@ -26,9 +27,14 @@ import '../services/firebase_storage_upload_exception.dart';
 import '../services/seller_payout_service.dart';
 import '../utils/style.dart';
 import '../utils/utils.dart';
+import 'credit.dart';
+import 'direct_dashboard_card.dart';
+import 'direct_order_sheet.dart';
+import 'listings.dart';
 import 'login.dart';
 import 'new_product.dart';
 import 'order_chat_screen.dart';
+import 'store_reviews.dart';
 
 class HomeScreen extends StatefulWidget {
   static const routeName = '/home';
@@ -41,6 +47,17 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _selectedIndex = 0;
   NotificationProvider? _notificationProvider;
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        if (mounted) context.read<CreditProvider>().onAppResumed();
+      },
+    );
+  }
 
   final List<Widget> _pages = const [
     _DashboardView(),
@@ -71,6 +88,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _notificationProvider?.removeListener(_handlePendingNotification);
     super.dispose();
   }
@@ -97,7 +115,8 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     }
 
-    if (order != null) {
+    // A review is read on the Account tab, not on the order.
+    if (order != null && consumed.action != 'order_reviewed') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _showOrderDetailSheet(context, order);
@@ -182,7 +201,8 @@ class _SellerBottomBar extends StatelessWidget {
               order.status == OrderStatus.awaitingPayment ||
               order.status == OrderStatus.escrowFunded ||
               order.status == OrderStatus.preparingShipment ||
-              order.status == OrderStatus.disputed,
+              order.status == OrderStatus.disputed ||
+              order.awaitsPaymentConfirmation,
         )
         .length;
     final shippingBadgeCount = orders
@@ -386,8 +406,7 @@ class _DashboardView extends StatelessWidget {
             const SizedBox(height: 16),
             _ProfileErrorBanner(
               message: context.watch<AuthProvider>().profileError!,
-              onDismiss: () =>
-                  context.read<AuthProvider>().clearProfileError(),
+              onDismiss: () => context.read<AuthProvider>().clearProfileError(),
             ),
           ],
           const SizedBox(height: 16),
@@ -409,11 +428,31 @@ class _DashboardView extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          _EscrowFlowSnapshot(
-            awaitingPaymentCount: awaitingPaymentCount,
-            readyToShipCount: readyToShipCount,
-            awaitingReleaseCount: awaitingReleaseCount,
-          ),
+          // On prepaid credit there is no escrow to track; what matters is
+          // the credit left and any order waiting for an answer.
+          if (context.watch<CreditProvider>().enabled)
+            DirectDashboardCard(
+              balance: context.watch<CreditProvider>().balance,
+              balanceKnown: context.watch<CreditProvider>().hasBalance,
+              oweLimit: context.watch<CreditProvider>().oweLimit,
+              waiting:
+                  sellerOrders.where((order) => order.needsAcceptance).toList(),
+              paymentsToConfirm: orders.paymentsToConfirm,
+              needsPaymentMethod:
+                  context.watch<AuthProvider>().profile?.paymentChannels.isEmpty ??
+                      false,
+              onAddPaymentMethod: () => _openAddPaymentChannel(context),
+              onTopUp: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const CreditScreen()),
+              ),
+              onOpenOrder: (order) => _showOrderDetailSheet(context, order),
+            )
+          else
+            _EscrowFlowSnapshot(
+              awaitingPaymentCount: awaitingPaymentCount,
+              readyToShipCount: readyToShipCount,
+              awaitingReleaseCount: awaitingReleaseCount,
+            ),
           const SizedBox(height: 16),
           _SalesChartCard(records: salesRecords),
           const SizedBox(height: 16),
@@ -421,7 +460,13 @@ class _DashboardView extends StatelessWidget {
             onAddProduct: () => Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const NewProductScreen()),
             ),
-            onPaymentsTap: () => _showPaymentsFlowSheet(context),
+            onPaymentsTap: () => context.read<CreditProvider>().enabled
+                ? Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const CreditScreen(),
+                    ),
+                  )
+                : _showPaymentsFlowSheet(context),
             onReturnsTap: () => _showReturnsSheet(context),
             onCommunicationsTap: () => _showCommunicationsSheet(context),
           ),
@@ -869,8 +914,16 @@ class _ActionList extends StatelessWidget {
             onTap: onReturnsTap,
           ),
           _ActionTile(
-            title: 'Payments',
-            subtitle: '15-min payment window, escrow, payout release',
+            title: context.watch<CreditProvider>().enabled
+                ? (context.watch<CreditProvider>().usesOweLimit
+                    ? 'Ada za Kariakoonline'
+                    : 'Salio la duka')
+                : 'Payments',
+            subtitle: context.watch<CreditProvider>().enabled
+                ? (context.watch<CreditProvider>().usesOweLimit
+                    ? 'Unachodaiwa, jinsi ya kulipa na historia ya ada'
+                    : 'Ongeza salio na uone historia ya ada')
+                : '15-min payment window, escrow, payout release',
             icon: Icons.payments_outlined,
             onTap: onPaymentsTap,
           ),
@@ -1666,60 +1719,59 @@ class _PaymentsFlowSheetState extends State<_PaymentsFlowSheet> {
         child: ListView(
           controller: controller,
           children: [
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Escrow releases and payouts',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Escrow releases and payouts',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                  ),
                 ),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.close),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Seller payments follow the marketplace order flow. Do not ship unpaid orders.',
-            style: TextStyle(height: 1.35),
-          ),
-          const SizedBox(height: 18),
-          StreamBuilder<List<SellerPayout>>(
-            stream: _payouts,
-            builder: (context, snapshot) => _SettlementsSection(
-              payouts: snapshot.data ?? const <SellerPayout>[],
-              isLoading:
-                  snapshot.connectionState == ConnectionState.waiting,
-              hasError: snapshot.hasError,
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
             ),
-          ),
-          const SizedBox(height: 18),
-          const _FlowStep(
-            icon: Icons.schedule_outlined,
-            title: '1. Buyer payment window',
-            description:
-                'The buyer has 15 minutes after placing the order to complete payment using the selected payment method.',
-          ),
-          const _FlowStep(
-            icon: Icons.account_balance_wallet_outlined,
-            title: '2. Funds held in escrow',
-            description:
-                'After payment is confirmed, the order becomes seller action. Funds stay protected until delivery progress is confirmed.',
-          ),
-          const _FlowStep(
-            icon: Icons.local_shipping_outlined,
-            title: '3. Seller delivery responsibility',
-            description:
-                'The seller must pack the order, hand it to pickup/delivery, and mark delivery steps truthfully in the seller app.',
-          ),
-          const _FlowStep(
-            icon: Icons.payments_outlined,
-            title: '4. Payout release',
-            description:
-                'Payout is ready only after delivery is confirmed or the marketplace releases escrow.',
-          ),
+            const SizedBox(height: 8),
+            const Text(
+              'Seller payments follow the marketplace order flow. Do not ship unpaid orders.',
+              style: TextStyle(height: 1.35),
+            ),
+            const SizedBox(height: 18),
+            StreamBuilder<List<SellerPayout>>(
+              stream: _payouts,
+              builder: (context, snapshot) => _SettlementsSection(
+                payouts: snapshot.data ?? const <SellerPayout>[],
+                isLoading: snapshot.connectionState == ConnectionState.waiting,
+                hasError: snapshot.hasError,
+              ),
+            ),
+            const SizedBox(height: 18),
+            const _FlowStep(
+              icon: Icons.schedule_outlined,
+              title: '1. Buyer payment window',
+              description:
+                  'The buyer has 15 minutes after placing the order to complete payment using the selected payment method.',
+            ),
+            const _FlowStep(
+              icon: Icons.account_balance_wallet_outlined,
+              title: '2. Funds held in escrow',
+              description:
+                  'After payment is confirmed, the order becomes seller action. Funds stay protected until delivery progress is confirmed.',
+            ),
+            const _FlowStep(
+              icon: Icons.local_shipping_outlined,
+              title: '3. Seller delivery responsibility',
+              description:
+                  'The seller must pack the order, hand it to pickup/delivery, and mark delivery steps truthfully in the seller app.',
+            ),
+            const _FlowStep(
+              icon: Icons.payments_outlined,
+              title: '4. Payout release',
+              description:
+                  'Payout is ready only after delivery is confirmed or the marketplace releases escrow.',
+            ),
           ],
         ),
       ),
@@ -1993,16 +2045,10 @@ class _ProductHighlightGrid extends StatelessWidget {
             separatorBuilder: (_, __) => const SizedBox(width: 12),
             itemBuilder: (_, index) {
               final product = products[index];
-              final cover = product.media.isNotEmpty
-                  ? product.media.first
-                  : 'https://via.placeholder.com/300';
+              final cover =
+                  product.media.isNotEmpty ? product.media.first : null;
               return GestureDetector(
-                onTap: () => showModalBottomSheet(
-                  context: context,
-                  isScrollControlled: true,
-                  useSafeArea: true,
-                  builder: (_) => _ProductPreviewSheet(product: product),
-                ),
+                onTap: () => showProductPreview(context, product),
                 child: Container(
                   width: 160,
                   decoration: BoxDecoration(
@@ -2017,11 +2063,10 @@ class _ProductHighlightGrid extends StatelessWidget {
                           ClipRRect(
                             borderRadius: const BorderRadius.vertical(
                                 top: Radius.circular(20)),
-                            child: SellerProductImage(
+                            child: ListingImage(
                               source: cover,
                               height: 130,
                               width: 160,
-                              fit: BoxFit.cover,
                             ),
                           ),
                           Positioned(
@@ -2124,17 +2169,6 @@ String _productPriceHeadline(ProductItem product) {
     return '${formatCurrency(product.retailPrice)} / ${formatCurrency(product.wholesalePrice)}';
   }
   return formatCurrency(product.displayPrice);
-}
-
-String _productPriceRangeLabel(ProductItem product) {
-  if (product.availableForRetail &&
-      product.availableForWholesale &&
-      product.lowestPrice > 0 &&
-      product.highestPrice > 0 &&
-      product.lowestPrice != product.highestPrice) {
-    return 'From ${formatCurrency(product.lowestPrice)} to ${formatCurrency(product.highestPrice)}';
-  }
-  return 'From ${formatCurrency(product.displayPrice)}';
 }
 
 String _productModeSummary(ProductItem product) {
@@ -2942,9 +2976,18 @@ class _OrderCard extends StatelessWidget {
                     runSpacing: 4,
                     children: [
                       _BadgeChip(
-                        label: _statusText(order.status),
-                        color: _statusColor(order.status),
+                        label: order.isDirect
+                            ? directOrderLabel(order)
+                            : _statusText(order.status),
+                        color: order.isDirect
+                            ? directOrderColor(order)
+                            : _statusColor(order.status),
                       ),
+                      if (order.awaitsPaymentConfirmation)
+                        const _BadgeChip(
+                          label: paymentToConfirmBadge,
+                          color: sellerRed,
+                        ),
                       if (order.isAwaitingBuyerPayment)
                         _BadgeChip(
                           label: _paymentWindowText(order),
@@ -3078,15 +3121,17 @@ class _ShippingResponsibilityBanner extends StatelessWidget {
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: sellerGreen.withValues(alpha: 0.16)),
       ),
-      child: const Row(
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.local_shipping_outlined, color: sellerGreen),
-          SizedBox(width: 10),
+          const Icon(Icons.local_shipping_outlined, color: sellerGreen),
+          const SizedBox(width: 10),
           Expanded(
             child: Text(
-              'Only paid escrow orders should be fulfilled. Seller is responsible for packing, handoff, and truthful delivery updates.',
-              style: TextStyle(height: 1.35),
+              context.watch<CreditProvider>().enabled
+                  ? 'Hapa unaona oda ulizokubali. Mnunuzi anakulipa wewe moja kwa moja anapopokea mzigo.'
+                  : 'Only paid escrow orders should be fulfilled. Seller is responsible for packing, handoff, and truthful delivery updates.',
+              style: const TextStyle(height: 1.35),
             ),
           ),
         ],
@@ -3102,12 +3147,19 @@ class _ShippingCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final label = switch (order.status) {
-      OrderStatus.escrowFunded => 'Mark packed',
-      OrderStatus.preparingShipment => 'Mark in transit',
-      OrderStatus.outForDelivery => 'Mark delivered',
-      _ => 'Delivered',
-    };
+    final label = order.isDirect
+        ? switch (order.status) {
+            OrderStatus.escrowFunded => 'Nimefunga mzigo',
+            OrderStatus.preparingShipment => 'Mzigo uko njiani',
+            OrderStatus.outForDelivery => 'Mzigo umefika, nimelipwa',
+            _ => 'Umefika',
+          }
+        : switch (order.status) {
+            OrderStatus.escrowFunded => 'Mark packed',
+            OrderStatus.preparingShipment => 'Mark in transit',
+            OrderStatus.outForDelivery => 'Mark delivered',
+            _ => 'Delivered',
+          };
     Future<void> run(Future<bool> Function() action) async {
       final ok = await action();
       if (ok || !context.mounted) return;
@@ -3186,13 +3238,15 @@ class _ShippingCard extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             Text(
-              order.status == OrderStatus.escrowFunded
-                  ? 'Escrow is funded. Start preparing the package and mark collected only after courier or pickup handoff.'
-                  : order.status == OrderStatus.preparingShipment
-                      ? 'Escrow is funded. Pack the order and mark collected only after courier/pickup handoff.'
-                      : order.status == OrderStatus.outForDelivery
-                          ? 'Keep delivery moving and mark delivered only after the buyer receives the package.'
-                          : 'Delivery is confirmed; payout release depends on buyer or marketplace confirmation.',
+              order.isDirect
+                  ? 'Mnunuzi atakulipa wewe moja kwa moja anapopokea mzigo. Bonyeza hatua inayofuata pale tu inapokuwa imefanyika kweli.'
+                  : order.status == OrderStatus.escrowFunded
+                      ? 'Escrow is funded. Start preparing the package and mark collected only after courier or pickup handoff.'
+                      : order.status == OrderStatus.preparingShipment
+                          ? 'Escrow is funded. Pack the order and mark collected only after courier/pickup handoff.'
+                          : order.status == OrderStatus.outForDelivery
+                              ? 'Keep delivery moving and mark delivered only after the buyer receives the package.'
+                              : 'Delivery is confirmed; payout release depends on buyer or marketplace confirmation.',
               style: TextStyle(color: Colors.grey.shade700, height: 1.35),
             ),
             const SizedBox(height: 12),
@@ -3214,7 +3268,7 @@ class _ShippingCard extends StatelessWidget {
   String _statusLabel(OrderStatus status) {
     switch (status) {
       case OrderStatus.escrowFunded:
-        return 'Escrow';
+        return order.isDirect ? 'Imekubaliwa' : 'Escrow';
       case OrderStatus.preparingShipment:
         return 'Packing';
       case OrderStatus.outForDelivery:
@@ -3237,20 +3291,175 @@ class AccountSection extends StatelessWidget {
     final profile = auth.profile;
     final channels = profile?.paymentChannels ?? [];
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        _AccountHeader(
-          profile: profile,
-          listingCount: products.length,
+    // Laid out like a social profile, which sellers already know how to
+    // read: name bar, photo beside the numbers, bio, buttons, then the grid.
+    return ColoredBox(
+      color: Colors.white,
+      child: Column(
+        children: [
+          _ProfileTopBar(auth: auth, profile: profile),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.only(bottom: 24),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                  child: _AccountHeader(
+                    profile: profile,
+                    listingCount: products.length,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                  child: _AccountActions(auth: auth, profile: profile),
+                ),
+                const SizedBox(height: 18),
+                _PaymentMethods(channels: channels, auth: auth),
+                const SizedBox(height: 14),
+                StoreReviewsSection(
+                  sellerIds: profile?.productSellerIds ?? const [],
+                ),
+                const SizedBox(height: 10),
+                ListingManager(products: products),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _storeTitle(SellerProfile? profile) {
+  final name = profile?.storeName.trim() ?? '';
+  return name.isEmpty ? 'Kariakoo Seller' : name;
+}
+
+void _openSellerSettings(
+  BuildContext context,
+  AuthProvider auth,
+  SellerProfile? profile,
+) {
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => _SettingsScreen(auth: auth, profile: profile),
+    ),
+  );
+}
+
+Future<void> _openAccountSwitcher(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    builder: (sheetContext) {
+      final auth = sheetContext.read<AuthProvider>();
+      Future<void> signOut() async {
+        await auth.logout();
+        if (!sheetContext.mounted) return;
+        Navigator.of(sheetContext).pop();
+        Navigator.of(sheetContext).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (_) => const LoginScreen()),
+          (route) => false,
+        );
+      }
+
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade300,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: const Icon(Icons.switch_account_outlined),
+                title: const Text('Switch seller account'),
+                subtitle: const Text(
+                  'Go back to login and sign in with another seller account on this device.',
+                ),
+                onTap: signOut,
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout, color: sellerRed),
+                title: const Text('Logout'),
+                onTap: signOut,
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 16),
-        _AccountActions(auth: auth, profile: profile),
-        const SizedBox(height: 16),
-        _PaymentMethods(channels: channels, auth: auth),
-        const SizedBox(height: 24),
-        _ListingManager(products: products),
-      ],
+      );
+    },
+  );
+}
+
+/// The bar above the profile: store name on the left (tap to switch
+/// account), add a product and the menu on the right.
+class _ProfileTopBar extends StatelessWidget {
+  const _ProfileTopBar({required this.auth, required this.profile});
+
+  final AuthProvider auth;
+  final SellerProfile? profile;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 4, 0),
+      child: Row(
+        children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => _openAccountSwitcher(context),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          _storeTitle(profile),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                            color: sellerBlack,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.keyboard_arrow_down_rounded, size: 24),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Add product',
+            icon: const Icon(Icons.add_box_outlined, size: 28),
+            color: sellerBlack,
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const NewProductScreen(),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Settings',
+            icon: const Icon(Icons.menu_rounded, size: 28),
+            color: sellerBlack,
+            onPressed: () => _openSellerSettings(context, auth, profile),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -3272,31 +3481,46 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class _StatChip extends StatelessWidget {
-  const _StatChip({required this.label, required this.value});
+class _ProfileStat extends StatelessWidget {
+  const _ProfileStat({required this.label, required this.value});
 
   final String label;
   final String value;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.grey.shade100,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        children: [
-          Text(
-            value,
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-          Text(
-            label,
-            style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
-          ),
-        ],
+    // The numbers sit beside the photo, so their text may grow only a
+    // little with the phone's font setting before it is scaled to fit.
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                maxLines: 1,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: sellerBlack,
+                ),
+              ),
+            ),
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                maxLines: 1,
+                style: const TextStyle(fontSize: 13, color: sellerBlack),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -3310,67 +3534,6 @@ class _AccountHeader extends StatelessWidget {
 
   final SellerProfile? profile;
   final int listingCount;
-
-  Future<void> _openAccountSheet(BuildContext context) {
-    return showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) {
-        final auth = sheetContext.read<AuthProvider>();
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade300,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                ListTile(
-                  leading: const Icon(Icons.switch_account_outlined),
-                  title: const Text('Switch seller account'),
-                  subtitle: const Text(
-                    'Go back to login and sign in with another seller account on this device.',
-                  ),
-                  onTap: () async {
-                    await auth.logout();
-                    if (!sheetContext.mounted) return;
-                    Navigator.of(sheetContext).pop();
-                    Navigator.of(sheetContext).pushAndRemoveUntil(
-                      MaterialPageRoute(
-                        builder: (_) => const LoginScreen(),
-                      ),
-                      (route) => false,
-                    );
-                  },
-                ),
-                ListTile(
-                  leading: const Icon(Icons.logout, color: sellerRed),
-                  title: const Text('Logout'),
-                  onTap: () async {
-                    await auth.logout();
-                    if (!sheetContext.mounted) return;
-                    Navigator.of(sheetContext).pop();
-                    Navigator.of(sheetContext).pushAndRemoveUntil(
-                      MaterialPageRoute(
-                        builder: (_) => const LoginScreen(),
-                      ),
-                      (route) => false,
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 
   Future<void> _onAvatarTap(BuildContext context) async {
     final auth = context.read<AuthProvider>();
@@ -3536,50 +3699,16 @@ class _AccountHeader extends StatelessWidget {
     }
   }
 
-  Widget _buildAvatar(String initials) {
-    final avatarUrl = profile?.avatarUrl.trim() ?? '';
-    if (avatarUrl.isNotEmpty) {
-      return ClipOval(
-        child: CachedNetworkImage(
-          imageUrl: avatarUrl,
-          width: 72,
-          height: 72,
-          fit: BoxFit.cover,
-          placeholder: (_, __) => CircleAvatar(
-            radius: 36,
-            backgroundColor: sellerGreen.withValues(alpha: 0.15),
-            child: Text(
-              initials,
-              style: const TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: sellerGreen,
-              ),
-            ),
-          ),
-          errorWidget: (_, __, ___) => CircleAvatar(
-            radius: 36,
-            backgroundColor: sellerGreen.withValues(alpha: 0.15),
-            child: Text(
-              initials,
-              style: const TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: sellerGreen,
-              ),
-            ),
-          ),
-        ),
-      );
-    }
+  static const double _avatarSize = 82;
 
+  Widget _initialsAvatar(String initials) {
     return CircleAvatar(
-      radius: 36,
+      radius: _avatarSize / 2,
       backgroundColor: sellerGreen.withValues(alpha: 0.15),
       child: Text(
         initials,
         style: const TextStyle(
-          fontSize: 28,
+          fontSize: 30,
           fontWeight: FontWeight.bold,
           color: sellerGreen,
         ),
@@ -3587,130 +3716,190 @@ class _AccountHeader extends StatelessWidget {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final initials = (profile?.displayName ?? 'Seller').isNotEmpty
-        ? profile!.displayName.characters.first.toUpperCase()
-        : 'S';
+  Widget _buildAvatar(String initials) {
+    final avatarUrl = profile?.avatarUrl.trim() ?? '';
+    if (avatarUrl.isEmpty) return _initialsAvatar(initials);
+    return ClipOval(
+      child: CachedNetworkImage(
+        imageUrl: avatarUrl,
+        width: _avatarSize,
+        height: _avatarSize,
+        fit: BoxFit.cover,
+        placeholder: (_, __) => _initialsAvatar(initials),
+        errorWidget: (_, __, ___) => _initialsAvatar(initials),
+      ),
+    );
+  }
+
+  Widget _infoLine(IconData icon, String text) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.only(top: 3),
+      child: Row(
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(40),
-                    onTap: () => _onAvatarTap(context),
-                    child: _buildAvatar(initials),
-                  ),
-                  Positioned(
-                    bottom: 5,
-                    right: 0,
-                    child: Container(
-                      decoration: const BoxDecoration(
-                        color: Colors.black87,
-                        shape: BoxShape.circle,
-                      ),
-                      padding: const EdgeInsets.all(4),
-                      child: const Icon(
-                        Icons.camera_alt_outlined,
-                        size: 14,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            profile != null && profile!.storeName.isNotEmpty
-                                ? profile!.storeName
-                                : 'Kariakoo Seller',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 20,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: () => _openAccountSheet(context),
-                          icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                          splashRadius: 20,
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      ],
-                    ),
-                    Row(
-                      children: [
-                        Text(
-                          profile?.businessType ?? 'Marketplace Partner',
-                          style: TextStyle(color: Colors.grey.shade600),
-                        ),
-                        const SizedBox(width: 8),
-                        _MetaChip(
-                          icon: Icons.verified_user_outlined,
-                          label: profile?.sellerStatus == false
-                              ? 'Inactive'
-                              : 'Active seller',
-                          highlight: profile?.sellerStatus != false,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 2,
-                      runSpacing: 2,
-                      children: [
-                        if (profile?.phoneNumber.isNotEmpty == true)
-                          _MetaChip(
-                            icon: Icons.phone_outlined,
-                            label: profile!.phoneNumber,
-                          ),
-                        if (profile?.email.isNotEmpty == true)
-                          _MetaChip(
-                            icon: Icons.mail_outline,
-                            label: profile!.email,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        _StatChip(
-                          label: 'Listings',
-                          value: '$listingCount',
-                        ),
-                        const SizedBox(width: 12),
-                        _StatChip(
-                          label: 'Followers',
-                          value: _compactNumber(profile?.followerCount ?? 0),
-                        ),
-                        const SizedBox(width: 12),
-                        const _StatChip(label: 'Rating', value: '4.8'),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
+          Icon(icon, size: 15, color: Colors.grey.shade700),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14, color: sellerBlack),
+            ),
           ),
         ],
       ),
     );
   }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = _storeTitle(profile);
+    final initials = title.characters.first.toUpperCase();
+    final active = profile?.sellerStatus != false;
+    final businessType = profile?.businessType.trim() ?? '';
+    final bio = profile?.bio.trim() ?? '';
+    // The bio a new account starts with is a writing prompt, not a bio.
+    final showBio = bio.isNotEmpty && bio != _defaultBio;
+    final phone = profile?.phoneNumber.trim() ?? '';
+    final email = profile?.email.trim() ?? '';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Semantics(
+              button: true,
+              label: 'Change store photo',
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: () => _onAvatarTap(context),
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: sellerGreen, width: 2),
+                      ),
+                      child: _buildAvatar(initials),
+                    ),
+                    Positioned(
+                      bottom: 0,
+                      right: 0,
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: BoxDecoration(
+                          color: sellerGreen,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white, width: 2),
+                        ),
+                        child: const Icon(
+                          Icons.camera_alt_rounded,
+                          size: 13,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _ProfileStat(
+                      label: 'Listings',
+                      value: '$listingCount',
+                    ),
+                  ),
+                  Expanded(
+                    child: _ProfileStat(
+                      label: 'Followers',
+                      value: _compactNumber(profile?.followerCount ?? 0),
+                    ),
+                  ),
+                  Expanded(
+                    child: Builder(
+                      builder: (context) {
+                        final rating =
+                            context.watch<ProductProvider>().averageRating;
+                        return _ProfileStat(
+                          label: 'Rating',
+                          value:
+                              rating == null ? '–' : rating.toStringAsFixed(1),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w800,
+            color: sellerBlack,
+          ),
+        ),
+        if (businessType.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Text(
+              businessType,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 14, color: Colors.grey.shade600),
+            ),
+          ),
+        if (showBio)
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Text(
+              bio,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14, color: sellerBlack),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(
+            children: [
+              Icon(
+                active ? Icons.verified_rounded : Icons.pause_circle_outline,
+                size: 15,
+                color: active ? sellerGreen : Colors.grey.shade600,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                active ? 'Active seller' : 'Inactive',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: active ? sellerGreen : Colors.grey.shade700,
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (phone.isNotEmpty) _infoLine(Icons.phone_outlined, phone),
+        if (email.isNotEmpty) _infoLine(Icons.mail_outline, email),
+      ],
+    );
+  }
 }
+
+const _defaultBio = 'Let customers know what makes your store special.';
 
 class _AddChannelSheet extends StatefulWidget {
   const _AddChannelSheet();
@@ -3730,26 +3919,35 @@ class _AccountActions extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
+    final creditOn = context.watch<CreditProvider>().enabled;
+    return Row(
       children: [
-        _QuickActionChip(
-          label: 'Contact',
-          icon: Icons.mail_outline,
-          active: true,
-          onTap: () => _showContactSheet(context, profile),
+        Expanded(
+          child: _ProfileButton(
+            label: 'Edit profile',
+            onTap: () => _showEditProfileSheet(context, auth, profile),
+          ),
         ),
-        _QuickActionChip(
-          label: 'Settings',
-          icon: Icons.settings_outlined,
-          onTap: () => _openSettings(context, auth, profile),
+        const SizedBox(width: 6),
+        Expanded(
+          child: _ProfileButton(
+            label: 'Contact',
+            onTap: () => _showContactSheet(context, profile),
+          ),
         ),
-        _QuickActionChip(
-          label: 'Profile',
-          icon: Icons.edit_outlined,
-          onTap: () => _showEditProfileSheet(context, auth, profile),
-        ),
+        if (creditOn) ...[
+          const SizedBox(width: 6),
+          Expanded(
+            child: _ProfileButton(
+              label: context.watch<CreditProvider>().usesOweLimit
+                  ? 'Ada'
+                  : 'Salio',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const CreditScreen()),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -3775,21 +3973,6 @@ class _AccountActions extends StatelessWidget {
       context: context,
       useSafeArea: true,
       builder: (_) => _ContactSheet(profile: profile),
-    );
-  }
-
-  void _openSettings(
-    BuildContext context,
-    AuthProvider auth,
-    SellerProfile? profile,
-  ) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => _SettingsScreen(
-          auth: auth,
-          profile: profile,
-        ),
-      ),
     );
   }
 }
@@ -4276,86 +4459,45 @@ class _StatementRow extends StatelessWidget {
   }
 }
 
-class _QuickActionChip extends StatelessWidget {
-  const _QuickActionChip({
-    required this.label,
-    required this.icon,
-    this.active = false,
-    this.onTap,
-  });
+class _ProfileButton extends StatelessWidget {
+  const _ProfileButton({required this.label, required this.onTap});
 
   final String label;
-  final IconData icon;
-  final bool active;
-  final VoidCallback? onTap;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(20),
-      onTap: onTap,
-      child: Column(
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
-            decoration: BoxDecoration(
-              color: active ? sellerRed : Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: active ? Colors.transparent : Colors.grey.shade300,
+    return Material(
+      color: const Color(0xFFEFEFEF),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 40),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+            child: Center(
+              // Held near its designed size so the buttons in a row match;
+              // the box around it still scales down if a label cannot fit.
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.1,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: sellerBlack,
+                    ),
+                  ),
+                ),
               ),
             ),
-            child: Text(
-              label,
-              style: TextStyle(
-                color: active ? Colors.white : sellerRed,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MetaChip extends StatelessWidget {
-  const _MetaChip({
-    required this.icon,
-    required this.label,
-    this.highlight = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final bool highlight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: highlight ? sellerGreen.withOpacity(0.1) : Colors.grey.shade100,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            icon,
-            size: 14,
-            color: highlight ? sellerGreen : Colors.grey.shade600,
-          ),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              color: highlight ? sellerGreen : Colors.grey.shade700,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -4547,88 +4689,120 @@ class _PaymentMethods extends StatelessWidget {
   final List<PaymentChannel> channels;
   final AuthProvider auth;
 
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
+  static const double _circle = 62;
+
+  Widget _item({
+    required Widget circle,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: SizedBox(
+        width: _circle + 22,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            const Expanded(
-              child: Text(
-                'Payment methods',
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-              ),
-            ),
-            TextButton.icon(
-              onPressed: () => _openAddChannel(context),
-              style: TextButton.styleFrom(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              ),
-              icon: const Icon(Icons.add, size: 18),
-              label: const Text('Add'),
+            circle,
+            const SizedBox(height: 5),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12, color: sellerBlack),
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textScale = MediaQuery.textScalerOf(context);
+    // Buyers see these at checkout only in direct mode.
+    final direct = context.watch<CreditProvider>().enabled;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Payment methods',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.grey.shade700,
+                ),
+              ),
+              if (direct) ...[
+                const SizedBox(height: 2),
+                Text(
+                  channels.isEmpty
+                      ? 'Ongeza njia ya malipo. $buyersSeePaymentMethodNote'
+                      : buyersSeePaymentMethodNote,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.3,
+                    color: channels.isEmpty ? sellerRed : Colors.grey.shade600,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
         const SizedBox(height: 10),
         SizedBox(
-          height: 100,
+          height: _circle + 8 + textScale.scale(18),
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             itemCount: channels.length + 1,
-            separatorBuilder: (_, __) => const SizedBox(width: 16),
+            separatorBuilder: (_, __) => const SizedBox(width: 2),
             itemBuilder: (context, index) {
-              if (index == 0) {
-                return GestureDetector(
+              if (index == channels.length) {
+                return _item(
+                  label: 'Add',
                   onTap: () => _openAddChannel(context),
-                  child: Column(
-                    children: [
-                      CircleAvatar(
-                        radius: 34,
-                        backgroundColor: sellerGreen.withOpacity(0.1),
-                        child: const Icon(Icons.add, color: sellerGreen),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text('Add'),
-                    ],
+                  circle: Container(
+                    width: _circle,
+                    height: _circle,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.grey.shade400),
+                    ),
+                    child: const Icon(Icons.add, color: sellerBlack, size: 28),
                   ),
                 );
               }
-              final channel = channels[index - 1];
-              return GestureDetector(
+              final channel = channels[index];
+              return _item(
+                label: channel.type.shortLabel,
                 onTap: () => _showPaymentDetail(context, channel),
-                child: Column(
-                  children: [
-                    Container(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: channel.isPrimary
-                              ? sellerGreen
-                              : Colors.grey.shade300,
-                          width: 3,
-                        ),
-                      ),
-                      child: CircleAvatar(
-                        backgroundColor: Colors.grey.shade100,
-                        radius: 30,
-                        child: ClipOval(
-                          child: Image.asset(
-                            _paymentIcon(channel.type),
-                            fit: BoxFit.cover,
-                          ),
-                        ),
-                      ),
+                circle: Container(
+                  width: _circle,
+                  height: _circle,
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: channel.isPrimary
+                          ? sellerGreen
+                          : Colors.grey.shade300,
+                      width: 2,
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      channel.type.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                  ),
+                  child: ClipOval(
+                    child: Image.asset(
+                      _paymentIcon(channel.type),
+                      fit: BoxFit.cover,
                     ),
-                  ],
+                  ),
                 ),
               );
             },
@@ -4638,14 +4812,7 @@ class _PaymentMethods extends StatelessWidget {
     );
   }
 
-  void _openAddChannel(BuildContext context) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => const _AddChannelSheet(),
-    );
-  }
+  void _openAddChannel(BuildContext context) => _openAddPaymentChannel(context);
 
   void _showPaymentDetail(BuildContext context, PaymentChannel channel) {
     showModalBottomSheet(
@@ -4667,259 +4834,6 @@ String _paymentIcon(PaymentChannelType type) {
       return 'assets/icons/tigopesa-icon.jpg';
     default:
       return 'assets/icons/back-icon.jpg';
-  }
-}
-
-class _ListingManager extends StatelessWidget {
-  const _ListingManager({required this.products});
-
-  final List<ProductItem> products;
-
-  @override
-  Widget build(BuildContext context) {
-    final orderProvider = context.watch<OrderProvider>();
-    final filtered = products.take(10).toList();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Your listings',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-              ),
-            ),
-            Material(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(16),
-                onTap: () => _showListingFilterSheet(context),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: Colors.grey.shade200),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.tune_rounded, size: 18, color: sellerBlack),
-                      SizedBox(width: 6),
-                      Text(
-                        'Filter',
-                        style: TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: 0.7,
-          ),
-          itemCount: filtered.length,
-          itemBuilder: (_, index) {
-            final product = filtered[index];
-            final reservedUnits =
-                orderProvider.reservedUnitsForProduct(product);
-            final availableUnits =
-                orderProvider.availableUnitsForProduct(product);
-            final source = product.media.isNotEmpty
-                ? product.media.first
-                : 'https://via.placeholder.com/80';
-            return GestureDetector(
-              onTap: () => showModalBottomSheet(
-                context: context,
-                isScrollControlled: true,
-                useSafeArea: true,
-                builder: (_) => _ProductPreviewSheet(product: product),
-              ),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ClipRRect(
-                      borderRadius:
-                          const BorderRadius.vertical(top: Radius.circular(20)),
-                      child: SellerProductImage(
-                        source: source,
-                        height: 110,
-                        width: double.infinity,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            product.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _productPriceRangeLabel(product),
-                            style: TextStyle(color: Colors.grey.shade600),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            _productModeSummary(product),
-                            style: TextStyle(
-                              color: Colors.grey.shade600,
-                              fontSize: 12,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Status: ${_productStatusLabel(product.status)}',
-                            style: TextStyle(
-                              color: _productStatusColor(product.status),
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Stock ${product.stock} • Reserved $reservedUnits • Available $availableUnits',
-                            style: TextStyle(
-                              color: Colors.grey.shade600,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
-      ],
-    );
-  }
-}
-
-void _showListingFilterSheet(BuildContext context) {
-  showModalBottomSheet(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    builder: (_) => const _ListingFilterSheet(),
-  );
-}
-
-class _ListingFilterSheet extends StatelessWidget {
-  const _ListingFilterSheet();
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade300,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            const Text(
-              'Filter listings',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-            ),
-            const SizedBox(height: 16),
-            const _FilterOptionTile(
-              icon: Icons.check_circle_outline,
-              title: 'Published',
-              subtitle: 'Show active seller listings',
-            ),
-            const _FilterOptionTile(
-              icon: Icons.edit_note_outlined,
-              title: 'Draft',
-              subtitle: 'Show unfinished listings',
-            ),
-            const _FilterOptionTile(
-              icon: Icons.pause_circle_outline,
-              title: 'Paused',
-              subtitle: 'Show archived or hidden listings',
-            ),
-            const _FilterOptionTile(
-              icon: Icons.pending_actions_outlined,
-              title: 'Under review',
-              subtitle: 'Show listings waiting for review',
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton(
-                onPressed: () => Navigator.of(context).pop(),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: sellerRed,
-                  foregroundColor: Colors.white,
-                ),
-                child: const Text('Close'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _FilterOptionTile extends StatelessWidget {
-  const _FilterOptionTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: CircleAvatar(
-        radius: 18,
-        backgroundColor: sellerGreen.withValues(alpha: 0.12),
-        child: Icon(icon, size: 18, color: sellerGreen),
-      ),
-      title: Text(
-        title,
-        style: const TextStyle(fontWeight: FontWeight.w600),
-      ),
-      subtitle: Text(subtitle),
-    );
   }
 }
 
@@ -5058,6 +4972,9 @@ class _AddChannelSheetState extends State<_AddChannelSheet> {
   final TextEditingController _instructionController = TextEditingController();
   bool _primary = false;
   bool _isSaving = false;
+  String? _nameError;
+  String? _numberError;
+  String? _instructionsError;
 
   @override
   void dispose() {
@@ -5067,62 +4984,173 @@ class _AddChannelSheetState extends State<_AddChannelSheet> {
     super.dispose();
   }
 
+  bool _validate(PaymentChannelFormSpec spec) {
+    final name = _nameController.text.trim();
+    final instructions = _instructionController.text.trim();
+    setState(() {
+      _nameError = name.length < 2 ? 'Weka ${spec.nameLabel.toLowerCase()}.' : null;
+      _numberError =
+          validatePaymentAccountNumber(_type, _accountController.text);
+      _instructionsError = spec.instructionsRequired && instructions.length < 2
+          ? 'Weka ${spec.instructionsLabel.toLowerCase()}.'
+          : null;
+    });
+    return _nameError == null &&
+        _numberError == null &&
+        _instructionsError == null;
+  }
+
+  Future<void> _save(AuthProvider auth, PaymentChannelFormSpec spec) async {
+    if (!_validate(spec)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+    setState(() => _isSaving = true);
+    final channel = PaymentChannel(
+      id: const Uuid().v4(),
+      type: _type,
+      displayName: _nameController.text.trim(),
+      accountNumber: _accountController.text.trim(),
+      instructions: _instructionController.text.trim(),
+      // The first method a store adds is the one buyers see first.
+      isPrimary: _primary || (auth.profile?.paymentChannels.isEmpty ?? false),
+    );
+
+    try {
+      await auth.addPaymentChannel(channel);
+      if (!mounted) return;
+      navigator.pop();
+      messenger.showSnackBar(
+        SnackBar(content: Text('${_type.shortLabel} imehifadhiwa.')),
+      );
+    } on FirebaseSessionException catch (error) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text(error.message)));
+    } catch (_) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Imeshindikana kuhifadhi. Jaribu tena.'),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = context.read<AuthProvider>();
-    return Padding(
+    final spec = paymentChannelFormSpec(_type);
+    final hasChannels = auth.profile?.paymentChannels.isNotEmpty ?? false;
+    return SingleChildScrollView(
       padding: EdgeInsets.only(
         left: 24,
         right: 24,
-        top: 24,
+        top: 16,
         bottom: MediaQuery.of(context).viewInsets.bottom + 24,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.grey.shade300,
-              borderRadius: BorderRadius.circular(4),
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.grey.shade300,
+                borderRadius: BorderRadius.circular(4),
+              ),
             ),
           ),
           const SizedBox(height: 16),
+          const Text(
+            'Ongeza njia ya malipo',
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+              color: sellerBlack,
+            ),
+          ),
+          if (context.watch<CreditProvider>().enabled) ...[
+            const SizedBox(height: 6),
+            const Text(
+              buyersSeePaymentMethodNote,
+              style: TextStyle(fontSize: 14, height: 1.35, color: sellerGray),
+            ),
+          ],
+          const SizedBox(height: 12),
           DropdownButtonFormField<PaymentChannelType>(
             initialValue: _type,
-            decoration: const InputDecoration(labelText: 'Channel type'),
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: 'Aina'),
             items: PaymentChannelType.values
                 .map(
                   (type) => DropdownMenuItem(
                     value: type,
-                    child: Text(type.label),
+                    child: Text(
+                      type.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 )
                 .toList(),
-            onChanged: (value) => setState(() => _type = value!),
+            onChanged: _isSaving
+                ? null
+                : (value) => setState(() {
+                      _type = value!;
+                      _nameError = null;
+                      _numberError = null;
+                      _instructionsError = null;
+                    }),
           ),
           TextField(
             controller: _nameController,
             enabled: !_isSaving,
-            decoration: const InputDecoration(labelText: 'Display name'),
+            textCapitalization: TextCapitalization.characters,
+            decoration: InputDecoration(
+              labelText: spec.nameLabel,
+              hintText: spec.nameHint,
+              errorText: _nameError,
+            ),
           ),
           TextField(
             controller: _accountController,
             enabled: !_isSaving,
-            decoration: const InputDecoration(labelText: 'Account / Number'),
+            keyboardType:
+                spec.numberIsDigits ? TextInputType.phone : TextInputType.text,
+            decoration: InputDecoration(
+              labelText: spec.numberLabel,
+              hintText: spec.numberHint.isEmpty ? null : spec.numberHint,
+              errorText: _numberError,
+            ),
           ),
           TextField(
             controller: _instructionController,
             enabled: !_isSaving,
-            decoration: const InputDecoration(labelText: 'Instructions'),
+            maxLines: 2,
+            minLines: 1,
+            maxLength: 300,
+            textCapitalization: TextCapitalization.sentences,
+            decoration: InputDecoration(
+              labelText: spec.instructionsLabel,
+              hintText: spec.instructionsHint,
+              errorText: _instructionsError,
+            ),
           ),
-          SwitchListTile(
-            title: const Text('Set as primary payout channel'),
-            value: _primary,
-            onChanged:
-                _isSaving ? null : (value) => setState(() => _primary = value),
-          ),
+          if (hasChannels)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Iwe njia kuu ya malipo'),
+              subtitle: const Text('Wanunuzi wataiona kwanza.'),
+              value: _primary,
+              onChanged: _isSaving
+                  ? null
+                  : (value) => setState(() => _primary = value),
+            ),
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
@@ -5135,65 +5163,7 @@ class _AddChannelSheetState extends State<_AddChannelSheet> {
                   borderRadius: BorderRadius.circular(30),
                 ),
               ),
-              onPressed: _isSaving
-                  ? null
-                  : () async {
-                      final messenger = ScaffoldMessenger.of(context);
-                      final displayName = _nameController.text.trim();
-                      final accountNumber = _accountController.text.trim();
-                      final instructions = _instructionController.text.trim();
-
-                      if (displayName.isEmpty || accountNumber.isEmpty) {
-                        messenger.showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                              'Display name and account number are required.',
-                            ),
-                          ),
-                        );
-                        return;
-                      }
-
-                      setState(() => _isSaving = true);
-                      final navigator = Navigator.of(context);
-                      final channel = PaymentChannel(
-                        id: const Uuid().v4(),
-                        type: _type,
-                        displayName: displayName,
-                        accountNumber: accountNumber,
-                        instructions: instructions,
-                        isPrimary: _primary,
-                      );
-
-                      try {
-                        await auth.addPaymentChannel(channel);
-                        if (!mounted) return;
-                        navigator.pop();
-                        messenger.showSnackBar(
-                          const SnackBar(
-                            content: Text('Payment method saved.'),
-                          ),
-                        );
-                      } on FirebaseSessionException catch (error) {
-                        if (!mounted) return;
-                        messenger.showSnackBar(
-                          SnackBar(content: Text(error.message)),
-                        );
-                      } catch (_) {
-                        if (!mounted) return;
-                        messenger.showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                              'Failed to save payment method. Try again.',
-                            ),
-                          ),
-                        );
-                      } finally {
-                        if (mounted) {
-                          setState(() => _isSaving = false);
-                        }
-                      }
-                    },
+              onPressed: _isSaving ? null : () => _save(auth, spec),
               child: _isSaving
                   ? const SizedBox(
                       height: 18,
@@ -5205,7 +5175,7 @@ class _AddChannelSheetState extends State<_AddChannelSheet> {
                         ),
                       ),
                     )
-                  : const Text('Save Payment Method'),
+                  : const Text('Hifadhi'),
             ),
           ),
         ],
@@ -5214,167 +5184,13 @@ class _AddChannelSheetState extends State<_AddChannelSheet> {
   }
 }
 
-class _ProductPreviewSheet extends StatelessWidget {
-  const _ProductPreviewSheet({required this.product});
-
-  final ProductItem product;
-
-  @override
-  Widget build(BuildContext context) {
-    final provider = context.read<ProductProvider>();
-    final orderProvider = context.watch<OrderProvider>();
-    final reservedUnits = orderProvider.reservedUnitsForProduct(product);
-    final availableUnits = orderProvider.availableUnitsForProduct(product);
-    return DraggableScrollableSheet(
-      expand: false,
-      initialChildSize: 0.85,
-      builder: (_, controller) {
-        return Container(
-          padding: const EdgeInsets.all(24),
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
-          ),
-          child: ListView(
-            controller: controller,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade300,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-              ),
-              Text(
-                product.title,
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 20,
-                ),
-              ),
-              const SizedBox(height: 12),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: SellerProductImage(
-                  source: product.media.isNotEmpty
-                      ? product.media.first
-                      : 'https://via.placeholder.com/500',
-                  height: 220,
-                  fit: BoxFit.cover,
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(product.description.isEmpty
-                  ? 'No description added yet.'
-                  : product.description),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                children: [
-                  _InsightChip(label: 'Stock', value: product.stock),
-                  _InsightChip(label: 'Reserved', value: reservedUnits),
-                  _InsightChip(label: 'Available', value: availableUnits),
-                  _InsightChip(label: 'Views', value: product.metrics.views),
-                  _InsightChip(label: 'Likes', value: product.metrics.likes),
-                  _InsightChip(
-                      label: 'Reviews', value: product.metrics.reviews),
-                ],
-              ),
-              const SizedBox(height: 24),
-              ..._buildStatusActions(context, provider),
-              const SizedBox(height: 8),
-              TextButton(
-                onPressed: () async {
-                  final navigator = Navigator.of(context);
-                  final messenger = ScaffoldMessenger.of(context);
-                  try {
-                    await provider.removeProduct(product.id);
-                    navigator.pop();
-                  } catch (_) {
-                    messenger.showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Could not remove this listing. Try again.',
-                        ),
-                      ),
-                    );
-                  }
-                },
-                style: TextButton.styleFrom(foregroundColor: sellerRed),
-                child: Text(
-                  product.status == ProductStatus.published
-                      ? 'Archive listing'
-                      : 'Remove listing',
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  List<Widget> _buildStatusActions(
-      BuildContext context, ProductProvider provider) {
-    switch (product.status) {
-      case ProductStatus.draft:
-        return [
-          ElevatedButton(
-            onPressed: () async {
-              await provider.setStatus(product.id, ProductStatus.pending);
-              if (context.mounted) Navigator.of(context).pop();
-            },
-            child: const Text('Send for review'),
-          ),
-        ];
-      case ProductStatus.pending:
-        return [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: const Color(0xFFFFF7E8),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: const Text(
-              'This listing is waiting for marketplace moderation. Only the marketplace team can approve and release it to buyers.',
-              style: TextStyle(height: 1.5),
-            ),
-          ),
-          const SizedBox(height: 12),
-          OutlinedButton(
-            onPressed: () async {
-              await provider.setStatus(product.id, ProductStatus.draft);
-              if (context.mounted) Navigator.of(context).pop();
-            },
-            child: const Text('Back to draft'),
-          ),
-        ];
-      case ProductStatus.published:
-        return [
-          ElevatedButton(
-            onPressed: () async {
-              await provider.setStatus(product.id, ProductStatus.archived);
-              if (context.mounted) Navigator.of(context).pop();
-            },
-            child: const Text('Pause listing'),
-          ),
-        ];
-      case ProductStatus.archived:
-        return [
-          ElevatedButton(
-            onPressed: () async {
-              await provider.setStatus(product.id, ProductStatus.pending);
-              if (context.mounted) Navigator.of(context).pop();
-            },
-            child: const Text('Resubmit for review'),
-          ),
-        ];
-    }
-  }
+void _openAddPaymentChannel(BuildContext context) {
+  showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => const _AddChannelSheet(),
+  );
 }
 
 void _showOrderDetailSheet(BuildContext context, SellerOrder order) {
@@ -5383,7 +5199,11 @@ void _showOrderDetailSheet(BuildContext context, SellerOrder order) {
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) => _OrderDetailSheet(order: order),
+    // Direct orders have their own sheet: accepting, reaching the buyer and
+    // closing the sale share nothing with the escrow steps.
+    builder: (_) => order.isDirect
+        ? DirectOrderSheet(order: order)
+        : _OrderDetailSheet(order: order),
   );
 }
 
@@ -5467,38 +5287,6 @@ class _ProofInfoTile extends StatelessWidget {
           color: color,
           fontWeight: FontWeight.w700,
         ),
-      ),
-    );
-  }
-}
-
-class _InsightChip extends StatelessWidget {
-  const _InsightChip({required this.label, required this.value});
-
-  final String label;
-  final int value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            formatCompact(value),
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(color: Colors.grey.shade600),
-          ),
-        ],
       ),
     );
   }

@@ -1,11 +1,16 @@
 import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 
 class OtpException implements Exception {
-  const OtpException(this.message);
+  const OtpException(this.message, {this.code});
 
+  /// Plain-language message that is safe to show to a seller.
   final String message;
+
+  /// The raw Firebase error code, kept so support can tell what went wrong.
+  final String? code;
 
   @override
   String toString() => message;
@@ -30,24 +35,69 @@ class OtpTicket {
   bool get isExpired => DateTime.now().isAfter(expiresAt);
 }
 
-class OtpService {
-  OtpService({FirebaseAuth? auth}) : _auth = auth ?? FirebaseAuth.instance;
+/// Turns whatever a Tanzanian seller types into the +255 form Firebase needs.
+///
+/// Accepts `0712 345 678`, `712345678`, `255712345678` and `+255712345678`.
+/// Returns null when it is not a Tanzanian mobile number. SMS is only enabled
+/// for Tanzania on the Firebase project, so no other country can sign in yet.
+String? normalizeTanzanianMobile(String input) {
+  var digits = input.replaceAll(RegExp(r'[^0-9]'), '');
+  if (digits.startsWith('255')) {
+    digits = digits.substring(3);
+  } else if (digits.startsWith('0')) {
+    digits = digits.substring(1);
+  }
+  if (!RegExp(r'^[67][0-9]{8}$').hasMatch(digits)) return null;
+  return '+255$digits';
+}
 
-  final FirebaseAuth _auth;
+/// `+255712345678` -> `+255 712 345 678`, for showing back to the seller.
+String formatTanzanianMobile(String e164) {
+  final match = RegExp(r'^\+255([0-9]{3})([0-9]{3})([0-9]{3})$').firstMatch(e164);
+  if (match == null) return e164;
+  return '+255 ${match[1]} ${match[2]} ${match[3]}';
+}
+
+class OtpService {
+  OtpService({FirebaseAuth? auth}) : _injectedAuth = auth;
+
+  // Resolved lazily so that constructing the service never touches the native
+  // plugin (the widget test builds one without a native side).
+  final FirebaseAuth? _injectedAuth;
+  FirebaseAuth get _auth => _injectedAuth ?? FirebaseAuth.instance;
+
   OtpTicket? _latestTicket;
   int? _resendToken;
   PhoneAuthCredential? _autoVerifiedCredential;
   bool _autoSignedIn = false;
+  Future<void>? _recaptchaWarmUp;
 
   /// Fired when Android auto-verified the device and signed the seller in
   /// after the code screen was already showing. Without it the seller sits
   /// waiting for an SMS that was never sent.
   void Function()? onAutoVerified;
 
+  /// The Firebase project enforces reCAPTCHA on phone sign-in. Loading its
+  /// configuration ahead of time means the first "send code" tap does not pay
+  /// for that round trip. It is only a warm-up: a failure here is ignored and
+  /// the sign-in request reports the real error, if there is one.
+  Future<void> warmUp() {
+    return _recaptchaWarmUp ??= () async {
+      try {
+        await _auth.initializeRecaptchaConfig();
+      } catch (error) {
+        debugPrint('OtpService: reCAPTCHA warm-up skipped ($error)');
+        _recaptchaWarmUp = null;
+      }
+    }();
+  }
+
   Future<OtpTicket> requestCode(String phoneNumber) async {
     final completer = Completer<OtpTicket>();
     _autoVerifiedCredential = null;
     _autoSignedIn = false;
+
+    await warmUp();
 
     try {
       await _auth.verifyPhoneNumber(
@@ -83,7 +133,7 @@ class OtpService {
         },
         verificationFailed: (error) {
           if (!completer.isCompleted) {
-            completer.completeError(OtpException(_messageForAuthError(error)));
+            completer.completeError(_exceptionFor(error));
           }
         },
         codeSent: (verificationId, resendToken) {
@@ -107,13 +157,14 @@ class OtpService {
         },
       );
     } on FirebaseAuthException catch (error) {
-      throw OtpException(_messageForAuthError(error));
+      throw _exceptionFor(error);
     }
 
     return completer.future.timeout(
       const Duration(seconds: 60),
       onTimeout: () => throw const OtpException(
-        'Firebase did not send an OTP in time. Check the phone number and try again.',
+        'Msimbo haujatumwa kwa wakati. Hakikisha namba ni sahihi kisha jaribu tena.',
+        code: 'timeout',
       ),
     );
   }
@@ -151,7 +202,7 @@ class OtpService {
           error.code == 'session-expired') {
         return false;
       }
-      throw OtpException(_messageForAuthError(error));
+      throw _exceptionFor(error);
     }
   }
 
@@ -162,25 +213,36 @@ class OtpService {
     return difference;
   }
 
+  OtpException _exceptionFor(FirebaseAuthException error) {
+    // The raw error never reaches the seller, so it has to reach the log or a
+    // sign-in that "does not work" cannot be diagnosed from a device.
+    debugPrint('OtpService: ${error.code} | ${error.message}');
+    return OtpException(_messageForAuthError(error), code: error.code);
+  }
+
   String _messageForAuthError(FirebaseAuthException error) {
+    final detail = (error.message ?? '').toLowerCase();
     switch (error.code) {
       case 'invalid-phone-number':
-        return 'The phone number is invalid. Use the full number with the country code.';
+        return 'Namba ya simu si sahihi. Andika kama 0712 345 678.';
       case 'too-many-requests':
-        return 'Too many OTP requests were made. Wait a few minutes and try again.';
-      case 'quota-exceeded':
-        return 'Firebase SMS quota has been exceeded for this project.';
-      case 'operation-not-allowed':
-        return 'Phone sign-in is disabled. Enable Phone under Firebase Authentication > Sign-in method.';
-      case 'captcha-check-failed':
-      case 'missing-client-identifier':
-        return 'Firebase could not verify this app. Check the iOS Firebase URL scheme and APNs/reCAPTCHA setup.';
+        return 'Umeomba msimbo mara nyingi. Subiri dakika chache kisha jaribu tena.';
       case 'network-request-failed':
-        return 'The device could not reach Firebase. Check the network and try again.';
+        return 'Hakuna mtandao. Angalia intaneti yako kisha jaribu tena.';
+      case 'quota-exceeded':
+        return 'Huduma ya SMS imejaa kwa sasa. Jaribu tena baadaye. (quota-exceeded)';
+      case 'operation-not-allowed':
+        // Firebase uses this code both when phone sign-in is switched off and
+        // when the number's country is not on the SMS allow-list.
+        if (detail.contains('region')) {
+          return 'Kwa sasa tunatuma msimbo kwa namba za Tanzania pekee.';
+        }
+        return 'Kuingia kwa namba ya simu hakujawezeshwa. Wasiliana na Kariakoonline. (operation-not-allowed)';
       default:
-        return error.message?.trim().isNotEmpty == true
-            ? error.message!.trim()
-            : 'Unable to send or verify the OTP right now.';
+        // Everything else is the app failing a Firebase check (reCAPTCHA, Play
+        // Integrity, the signing certificate) or a server fault. The seller
+        // cannot fix any of those, so say so and show the code for support.
+        return 'Imeshindikana kutuma msimbo kwa sasa. Jaribu tena baadaye au wasiliana na Kariakoonline. (${error.code})';
     }
   }
 }

@@ -33,6 +33,19 @@ class OrderProvider extends ChangeNotifier {
   bool get isLoading => _isLoading;
   String? get lastError => _lastError;
 
+  /// One row per direct order whose buyer sent proof of payment that this
+  /// seller has not answered yet (an order with several items has several
+  /// rows; only the first is kept).
+  List<SellerOrder> get paymentsToConfirm {
+    final byOrder = <String, SellerOrder>{};
+    for (final order in orders) {
+      if (order.awaitsPaymentConfirmation) {
+        byOrder.putIfAbsent(order.orderDocumentId, () => order);
+      }
+    }
+    return byOrder.values.toList(growable: false);
+  }
+
   int get activeOrders =>
       _orders.where((order) => order.isOpenLifecycle).length;
 
@@ -253,6 +266,98 @@ class OrderProvider extends ChangeNotifier {
         note: note,
       ),
       'Could not reject this return request.',
+    );
+  }
+
+  /// Set when the last accept failed for lack of credit, so the screen can
+  /// offer a top-up for exactly the amount missing.
+  InsufficientCreditException? _creditShortfall;
+  InsufficientCreditException? get creditShortfall => _creditShortfall;
+
+  /// Accepts a direct order (commission is taken from prepaid credit).
+  Future<bool> acceptOrder(String orderId) async {
+    final order = findById(orderId);
+    if (order == null || order.orderDocumentId.isEmpty) return false;
+    _lastError = null;
+    _creditShortfall = null;
+    notifyListeners();
+    try {
+      await _remoteService.acceptOrder(order.orderDocumentId);
+      await refreshOrders();
+      return true;
+    } on InsufficientCreditException catch (error) {
+      _creditShortfall = error;
+      _lastError = error.message;
+      notifyListeners();
+      return false;
+    } on MarketplaceOrderException catch (error) {
+      _lastError = error.message;
+      notifyListeners();
+      return false;
+    } catch (_) {
+      _lastError = 'Imeshindikana kukubali oda. Jaribu tena.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> declineOrder(String orderId, {String reason = ''}) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.declineOrder(docId, reason: reason),
+      'Imeshindikana kufuta oda. Jaribu tena.',
+    );
+  }
+
+  Future<bool> requestCommissionBack(String orderId, String reason) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.requestCommissionBack(docId, reason: reason),
+      'Imeshindikana kutuma ombi. Jaribu tena.',
+    );
+  }
+
+  /// "Baadhi ya bidhaa hazipo": asks the buyer to agree to the order without
+  /// [removeLines] (indexes into the order's `products`).
+  Future<bool> proposeItemChange(
+    String orderId,
+    List<int> removeLines, {
+    String note = '',
+  }) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.proposeItemChange(
+        docId,
+        removeLines: removeLines,
+        note: note,
+      ),
+      'Imeshindikana kutuma kwa mnunuzi. Jaribu tena.',
+    );
+  }
+
+  /// Reports a problem with an accepted direct order to Kariakoonline.
+  Future<bool> reportProblem(String orderId, String reason) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.reportProblem(docId, reason: reason),
+      'Imeshindikana kutuma ripoti. Jaribu tena.',
+    );
+  }
+
+  /// The seller's answer to a buyer's proof of payment on a direct order.
+  Future<bool> confirmPayment(
+    String orderId, {
+    required bool received,
+    String note = '',
+  }) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.confirmPayment(
+        docId,
+        received: received,
+        note: note,
+      ),
+      'Imeshindikana kutuma jibu lako. Jaribu tena.',
     );
   }
 

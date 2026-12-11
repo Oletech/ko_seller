@@ -8,6 +8,9 @@ class ProductMetrics extends Equatable {
   final int inCarts;
   final int shares;
 
+  /// Units ordered, counted by the marketplace (`num_order` on the product).
+  final int orders;
+
   const ProductMetrics({
     this.views = 0,
     this.likes = 0,
@@ -15,6 +18,7 @@ class ProductMetrics extends Equatable {
     this.rating = 0,
     this.inCarts = 0,
     this.shares = 0,
+    this.orders = 0,
   });
 
   ProductMetrics copyWith({
@@ -24,6 +28,7 @@ class ProductMetrics extends Equatable {
     double? rating,
     int? inCarts,
     int? shares,
+    int? orders,
   }) {
     return ProductMetrics(
       views: views ?? this.views,
@@ -32,6 +37,7 @@ class ProductMetrics extends Equatable {
       rating: rating ?? this.rating,
       inCarts: inCarts ?? this.inCarts,
       shares: shares ?? this.shares,
+      orders: orders ?? this.orders,
     );
   }
 
@@ -43,6 +49,7 @@ class ProductMetrics extends Equatable {
       'rating': rating,
       'inCarts': inCarts,
       'shares': shares,
+      'orders': orders,
     };
   }
 
@@ -54,20 +61,11 @@ class ProductMetrics extends Equatable {
       rating: (json['rating'] as num?)?.toDouble() ?? 0,
       inCarts: json['inCarts'] as int? ?? 0,
       shares: json['shares'] as int? ?? 0,
-    );
-  }
-
-  static ProductMetrics randomSeed(int seed) {
-    return ProductMetrics(
-      views: 120 + seed * 17,
-      likes: 35 + seed * 7,
-      reviews: 10 + seed,
-      rating: 3.8 + (seed % 3) * 0.2,
-      inCarts: 8 + seed,
-      shares: 5 + seed,
+      orders: json['orders'] as int? ?? 0,
     );
   }
 
   @override
-  List<Object?> get props => [views, likes, reviews, rating, inCarts, shares];
+  List<Object?> get props =>
+      [views, likes, reviews, rating, inCarts, shares, orders];
 }

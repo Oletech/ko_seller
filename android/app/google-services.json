@@ -67,6 +67,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "853459286281-51ogie7n8so0rs7f1a7udcthdug0qo4g.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "tz.co.oletech.kariakoonlineseller",
+            "certificate_hash": "eb39b90bcc9bb38b9e2eae7d09f4903614b8cb4d"
+          }
+        },
+        {
           "client_id": "853459286281-b77q04fpdfe2o4erlpuiid5hoe36e8st.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {

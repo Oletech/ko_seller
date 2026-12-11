@@ -2,6 +2,9 @@ import 'package:equatable/equatable.dart';
 import 'package:uuid/uuid.dart';
 
 import 'escrow_payment.dart';
+import 'order_item_change.dart';
+
+export 'order_item_change.dart';
 
 enum OrderStatus {
   awaitingPayment,
@@ -163,6 +166,33 @@ class OrderProof extends Equatable {
   final DateTime? submittedAt;
   final DateTime? verifiedAt;
 
+  // What a buyer sends on a direct order (`paymentProof` on the order). Empty
+  // for escrow orders, where the payment provider is the proof.
+
+  /// The mobile money or bank SMS the buyer pasted, word for word.
+  final String smsText;
+
+  /// Amount the backend read from [smsText]; null when it could not tell.
+  final double? amountClaimed;
+
+  /// What the order costs, as the backend saw it when the proof came in.
+  final double? amountDue;
+
+  /// `amountClaimed >= amountDue`; null when unknown.
+  final bool? amountMatches;
+
+  /// Another order already used the same transaction reference.
+  final String duplicateOrderNumber;
+
+  /// How the buyer says they paid (`mpesa`, `bankAccount`…), if they said.
+  final String method;
+
+  /// What this seller wrote when they said the money did not arrive.
+  final String sellerNote;
+
+  /// How many times the buyer has sent proof for this order.
+  final int submissionCount;
+
   const OrderProof({
     required this.label,
     this.status = OrderProofStatus.missing,
@@ -171,6 +201,14 @@ class OrderProof extends Equatable {
     this.assetUrl = '',
     this.submittedAt,
     this.verifiedAt,
+    this.smsText = '',
+    this.amountClaimed,
+    this.amountDue,
+    this.amountMatches,
+    this.duplicateOrderNumber = '',
+    this.method = '',
+    this.sellerNote = '',
+    this.submissionCount = 0,
   });
 
   bool get isAvailable =>
@@ -187,6 +225,14 @@ class OrderProof extends Equatable {
     String? assetUrl,
     DateTime? submittedAt,
     DateTime? verifiedAt,
+    String? smsText,
+    double? amountClaimed,
+    double? amountDue,
+    bool? amountMatches,
+    String? duplicateOrderNumber,
+    String? method,
+    String? sellerNote,
+    int? submissionCount,
   }) {
     return OrderProof(
       label: label ?? this.label,
@@ -196,6 +242,14 @@ class OrderProof extends Equatable {
       assetUrl: assetUrl ?? this.assetUrl,
       submittedAt: submittedAt ?? this.submittedAt,
       verifiedAt: verifiedAt ?? this.verifiedAt,
+      smsText: smsText ?? this.smsText,
+      amountClaimed: amountClaimed ?? this.amountClaimed,
+      amountDue: amountDue ?? this.amountDue,
+      amountMatches: amountMatches ?? this.amountMatches,
+      duplicateOrderNumber: duplicateOrderNumber ?? this.duplicateOrderNumber,
+      method: method ?? this.method,
+      sellerNote: sellerNote ?? this.sellerNote,
+      submissionCount: submissionCount ?? this.submissionCount,
     );
   }
 
@@ -207,6 +261,14 @@ class OrderProof extends Equatable {
         'assetUrl': assetUrl,
         'submittedAt': submittedAt?.toIso8601String(),
         'verifiedAt': verifiedAt?.toIso8601String(),
+        'smsText': smsText,
+        'amountClaimed': amountClaimed,
+        'amountDue': amountDue,
+        'amountMatches': amountMatches,
+        'duplicateOrderNumber': duplicateOrderNumber,
+        'method': method,
+        'sellerNote': sellerNote,
+        'submissionCount': submissionCount,
       };
 
   factory OrderProof.fromJson(Map<String, dynamic> json) {
@@ -225,6 +287,14 @@ class OrderProof extends Equatable {
       verifiedAt: json['verifiedAt'] == null
           ? null
           : DateTime.tryParse(json['verifiedAt'] as String),
+      smsText: json['smsText'] as String? ?? '',
+      amountClaimed: (json['amountClaimed'] as num?)?.toDouble(),
+      amountDue: (json['amountDue'] as num?)?.toDouble(),
+      amountMatches: json['amountMatches'] as bool?,
+      duplicateOrderNumber: json['duplicateOrderNumber'] as String? ?? '',
+      method: json['method'] as String? ?? '',
+      sellerNote: json['sellerNote'] as String? ?? '',
+      submissionCount: json['submissionCount'] as int? ?? 0,
     );
   }
 
@@ -237,7 +307,60 @@ class OrderProof extends Equatable {
         assetUrl,
         submittedAt,
         verifiedAt,
+        smsText,
+        amountClaimed,
+        amountDue,
+        amountMatches,
+        duplicateOrderNumber,
+        method,
+        sellerNote,
+        submissionCount,
       ];
+}
+
+/// Why a direct order can no longer be cancelled by the seller (or the
+/// buyer). Mirrors `directPaymentLock` in the backend; [reason] is the
+/// `details.reason` a refused `declineSellerOrder` carries.
+enum DirectOrderLock {
+  /// The buyer sent proof of payment and it waits for the seller's answer.
+  paymentSubmitted('payment_submitted'),
+
+  /// The seller confirmed the money arrived (or marked the order paid).
+  paid('paid'),
+
+  /// A problem report is open; only Kariakoonline can settle or cancel it.
+  disputeOpen('dispute_open');
+
+  const DirectOrderLock(this.reason);
+
+  final String reason;
+}
+
+/// One entry of `problemReports` on a direct order: who reported (`buyer`
+/// or `seller`), what they wrote, and when.
+class OrderProblemReport extends Equatable {
+  const OrderProblemReport({required this.by, required this.reason, this.at});
+
+  final String by;
+  final String reason;
+  final DateTime? at;
+
+  Map<String, dynamic> toJson() => {
+        'by': by,
+        'reason': reason,
+        'at': at?.toIso8601String(),
+      };
+
+  factory OrderProblemReport.fromJson(Map<String, dynamic> json) {
+    return OrderProblemReport(
+      by: json['by'] as String? ?? '',
+      reason: json['reason'] as String? ?? '',
+      at: DateTime.tryParse(json['at'] as String? ?? ''),
+    );
+  }
+
+  @override
+  List<Object?> get props => [by, reason, at];
 }
 
 class SellerOrder extends Equatable {
@@ -266,6 +389,62 @@ class SellerOrder extends Equatable {
   final bool hasUnreadUpdates;
   final bool isPaid;
 
+  /// True for an order placed in direct mode: the buyer pays this seller in
+  /// person and the marketplace takes [commission] from the seller's prepaid
+  /// credit when the order is accepted. Nothing about escrow applies to it.
+  final bool isDirect;
+
+  /// `pending`, `accepted`, `declined`, `expired` or `cancelled`. Empty for
+  /// escrow orders.
+  final String acceptance;
+
+  /// What accepting this order costs, in TZS.
+  final double commission;
+
+  /// `pending`, `charged`, `waived`, `not_charged`, `reversal_requested` or
+  /// `reversed`.
+  final String commissionStatus;
+
+  /// When an unanswered order is cancelled for the buyer.
+  final DateTime? acceptBy;
+
+  /// `buyer`, `seller` or `system` on a cancelled direct order.
+  final String cancelledBy;
+
+  /// What the buyer pays this seller on handover (goods plus delivery).
+  final double amountToCollect;
+
+  /// The order's `paymentStatus` as the backend wrote it. On a direct order:
+  /// `pay_on_delivery`, `payment_submitted`, `payment_rejected` or
+  /// `paid_to_seller`.
+  final String paymentStatus;
+
+  /// `open` while a problem report waits for Kariakoonline, `resolved` once
+  /// staff closed it, empty (or `none`) when nobody reported one.
+  final String disputeStatus;
+
+  /// `buyer` or `seller`: who reported the problem first.
+  final String disputeOpenedBy;
+
+  /// The first report's text.
+  final String disputeReason;
+
+  /// Every report on the order, oldest first.
+  final List<OrderProblemReport> problemReports;
+
+  /// What staff wrote when they closed the report.
+  final String disputeResolutionNote;
+
+  /// Every line of the order document (`products`), in order. Empty when the
+  /// projection did not carry them.
+  final List<OrderLine> lines;
+
+  /// The store's "some items are not available" proposal, if it made one.
+  final OrderItemChange? itemChange;
+
+  /// Lines taken off the order once the buyer agreed to the change.
+  final List<OrderLine> removedProducts;
+
   const SellerOrder({
     required this.id,
     this.orderDocumentId = '',
@@ -287,12 +466,87 @@ class SellerOrder extends Equatable {
     this.paymentExpiresAt,
     this.hasUnreadUpdates = false,
     this.isPaid = false,
+    this.isDirect = false,
+    this.acceptance = '',
+    this.commission = 0,
+    this.commissionStatus = '',
+    this.acceptBy,
+    this.cancelledBy = '',
+    this.amountToCollect = 0,
+    this.paymentStatus = '',
+    this.disputeStatus = '',
+    this.disputeOpenedBy = '',
+    this.disputeReason = '',
+    this.problemReports = const [],
+    this.disputeResolutionNote = '',
+    this.lines = const [],
+    this.itemChange,
+    this.removedProducts = const [],
   });
 
   double get total => product.price * quantity;
 
+  /// A direct order the seller has not answered yet. Until it is accepted the
+  /// buyer's contact details are not in this app at all.
+  bool get needsAcceptance =>
+      isDirect && acceptance == 'pending' && status != OrderStatus.cancelled;
+
+  bool get isAccepted => isDirect && acceptance == 'accepted';
+
+  /// The seller paid commission on an order that was then cancelled, and has
+  /// not asked for it back yet.
+  bool get canRequestCommissionBack =>
+      isDirect &&
+      status == OrderStatus.cancelled &&
+      commissionStatus == 'charged' &&
+      cancelLock == null;
+
+  /// Set when the seller can no longer cancel this direct order ("Mauzo
+  /// hayakufanyika", "Kataa oda") nor ask for the fee back: money is in play
+  /// or a problem report is open. Same order of checks as the backend's
+  /// `directPaymentLock`. Answering "Sijapokea" (proof rejected) lifts the
+  /// `paymentSubmitted` lock.
+  DirectOrderLock? get cancelLock {
+    if (!isDirect) return null;
+    if (disputeStatus == 'open') return DirectOrderLock.disputeOpen;
+    if (isPaid ||
+        paymentProof.status == OrderProofStatus.verified ||
+        paymentStatus == 'paid_to_seller') {
+      return DirectOrderLock.paid;
+    }
+    if (paymentProof.status == OrderProofStatus.submitted) {
+      return DirectOrderLock.paymentSubmitted;
+    }
+    return null;
+  }
+
+  bool get hasOpenProblem => isDirect && disputeStatus == 'open';
+
+  /// A "some items are not available" proposal waits for the buyer. Accepting
+  /// is refused until they answer (`change_open`); declining stays allowed.
+  bool get hasOpenItemChange =>
+      needsAcceptance && (itemChange?.isProposed ?? false);
+
+  /// The store may propose removing lines: the order waits for it, no
+  /// proposal is open, and it has more than one line (removing every line
+  /// is a decline).
+  bool get canProposeItemChange =>
+      needsAcceptance && !hasOpenItemChange && lines.length > 1;
+
+  /// An accepted direct order that was not cancelled: either side can report
+  /// a problem (`reportOrderProblem`).
+  bool get canReportProblem => isAccepted && status != OrderStatus.cancelled;
+
+  /// The buyer of a direct order says they paid and sent proof; the seller
+  /// has to check their own statement and answer.
+  bool get awaitsPaymentConfirmation =>
+      isDirect &&
+      status != OrderStatus.cancelled &&
+      (paymentProof.status == OrderProofStatus.submitted ||
+          paymentStatus == 'payment_submitted');
+
   bool get isAwaitingBuyerPayment =>
-      status == OrderStatus.awaitingPayment && !isPaid;
+      !isDirect && status == OrderStatus.awaitingPayment && !isPaid;
 
   bool get isEscrowFunded =>
       status == OrderStatus.escrowFunded ||
@@ -357,6 +611,22 @@ class SellerOrder extends Equatable {
     DateTime? paymentExpiresAt,
     bool? hasUnreadUpdates,
     bool? isPaid,
+    bool? isDirect,
+    String? acceptance,
+    double? commission,
+    String? commissionStatus,
+    DateTime? acceptBy,
+    String? cancelledBy,
+    double? amountToCollect,
+    String? paymentStatus,
+    String? disputeStatus,
+    String? disputeOpenedBy,
+    String? disputeReason,
+    List<OrderProblemReport>? problemReports,
+    String? disputeResolutionNote,
+    List<OrderLine>? lines,
+    OrderItemChange? itemChange,
+    List<OrderLine>? removedProducts,
   }) {
     return SellerOrder(
       id: id ?? this.id,
@@ -379,6 +649,23 @@ class SellerOrder extends Equatable {
       paymentExpiresAt: paymentExpiresAt ?? this.paymentExpiresAt,
       hasUnreadUpdates: hasUnreadUpdates ?? this.hasUnreadUpdates,
       isPaid: isPaid ?? this.isPaid,
+      isDirect: isDirect ?? this.isDirect,
+      acceptance: acceptance ?? this.acceptance,
+      commission: commission ?? this.commission,
+      commissionStatus: commissionStatus ?? this.commissionStatus,
+      acceptBy: acceptBy ?? this.acceptBy,
+      cancelledBy: cancelledBy ?? this.cancelledBy,
+      amountToCollect: amountToCollect ?? this.amountToCollect,
+      paymentStatus: paymentStatus ?? this.paymentStatus,
+      disputeStatus: disputeStatus ?? this.disputeStatus,
+      disputeOpenedBy: disputeOpenedBy ?? this.disputeOpenedBy,
+      disputeReason: disputeReason ?? this.disputeReason,
+      problemReports: problemReports ?? this.problemReports,
+      disputeResolutionNote:
+          disputeResolutionNote ?? this.disputeResolutionNote,
+      lines: lines ?? this.lines,
+      itemChange: itemChange ?? this.itemChange,
+      removedProducts: removedProducts ?? this.removedProducts,
     );
   }
 
@@ -404,6 +691,22 @@ class SellerOrder extends Equatable {
       'paymentExpiresAt': paymentExpiresAt?.toIso8601String(),
       'hasUnreadUpdates': hasUnreadUpdates,
       'isPaid': isPaid,
+      'isDirect': isDirect,
+      'acceptance': acceptance,
+      'commission': commission,
+      'commissionStatus': commissionStatus,
+      'acceptBy': acceptBy?.toIso8601String(),
+      'cancelledBy': cancelledBy,
+      'amountToCollect': amountToCollect,
+      'paymentStatus': paymentStatus,
+      'disputeStatus': disputeStatus,
+      'disputeOpenedBy': disputeOpenedBy,
+      'disputeReason': disputeReason,
+      'problemReports': problemReports.map((e) => e.toJson()).toList(),
+      'disputeResolutionNote': disputeResolutionNote,
+      'lines': lines.map((e) => e.toJson()).toList(),
+      'itemChange': itemChange?.toJson(),
+      'removedProducts': removedProducts.map((e) => e.toJson()).toList(),
     };
   }
 
@@ -447,6 +750,31 @@ class SellerOrder extends Equatable {
           DateTime.tryParse(json['paymentExpiresAt'] as String? ?? ''),
       hasUnreadUpdates: json['hasUnreadUpdates'] as bool? ?? false,
       isPaid: json['isPaid'] as bool? ?? false,
+      isDirect: json['isDirect'] as bool? ?? false,
+      acceptance: json['acceptance'] as String? ?? '',
+      commission: (json['commission'] as num?)?.toDouble() ?? 0,
+      commissionStatus: json['commissionStatus'] as String? ?? '',
+      acceptBy: DateTime.tryParse(json['acceptBy'] as String? ?? ''),
+      cancelledBy: json['cancelledBy'] as String? ?? '',
+      amountToCollect: (json['amountToCollect'] as num?)?.toDouble() ?? 0,
+      paymentStatus: json['paymentStatus'] as String? ?? '',
+      disputeStatus: json['disputeStatus'] as String? ?? '',
+      disputeOpenedBy: json['disputeOpenedBy'] as String? ?? '',
+      disputeReason: json['disputeReason'] as String? ?? '',
+      problemReports: (json['problemReports'] as List<dynamic>? ?? [])
+          .map((e) => OrderProblemReport.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+      disputeResolutionNote: json['disputeResolutionNote'] as String? ?? '',
+      lines: (json['lines'] as List<dynamic>? ?? [])
+          .map((e) => OrderLine.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+      itemChange: json['itemChange'] == null
+          ? null
+          : OrderItemChange.fromJson(
+              Map<String, dynamic>.from(json['itemChange'])),
+      removedProducts: (json['removedProducts'] as List<dynamic>? ?? [])
+          .map((e) => OrderLine.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
     );
   }
 
@@ -542,5 +870,21 @@ class SellerOrder extends Equatable {
         paymentExpiresAt,
         hasUnreadUpdates,
         isPaid,
+        isDirect,
+        acceptance,
+        commission,
+        commissionStatus,
+        acceptBy,
+        cancelledBy,
+        amountToCollect,
+        paymentStatus,
+        disputeStatus,
+        disputeOpenedBy,
+        disputeReason,
+        problemReports,
+        disputeResolutionNote,
+        lines,
+        itemChange,
+        removedProducts,
       ];
 }

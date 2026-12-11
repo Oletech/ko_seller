@@ -57,6 +57,23 @@ class MarketplaceProductService {
     return products;
   }
 
+  /// Live view of the seller's listings, so a marketplace decision (approved,
+  /// sent back) shows up without restarting the app.
+  Stream<List<ProductItem>> watchSellerProducts(SellerProfile seller) {
+    final sellerIds = seller.productSellerIds;
+    if (sellerIds.isEmpty) return Stream.value(const <ProductItem>[]);
+
+    final query = sellerIds.length == 1
+        ? _products.where('seller.id', isEqualTo: sellerIds.first)
+        : _products.where('seller.id', whereIn: sellerIds);
+
+    return query.snapshots().map((snapshot) {
+      final products = snapshot.docs.map(_toProductItem).toList();
+      products.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      return products;
+    });
+  }
+
   Future<ProductItem> createProduct({
     required ProductItem product,
     required SellerProfile seller,
@@ -145,6 +162,25 @@ class MarketplaceProductService {
     );
   }
 
+  /// Changes a live listing can take without going back for review. The
+  /// rules allow exactly these keys on an approved product.
+  Future<void> updateInventory(
+    String firestoreId, {
+    required int stock,
+    required bool allowNegotiation,
+  }) async {
+    await _sessionService.ensureSignedIn();
+    await _products.doc(firestoreId).set(
+      {
+        'color': _buildColorData(stock),
+        'stock': stock,
+        'allowNegotiation': allowNegotiation,
+        'updatedAt': FieldValue.serverTimestamp(),
+      },
+      SetOptions(merge: true),
+    );
+  }
+
   Future<void> removeProduct(String firestoreId) async {
     await _sessionService.ensureSignedIn();
     await _products.doc(firestoreId).delete();
@@ -156,27 +192,61 @@ class MarketplaceProductService {
     final releaseDate = _asDateTime(data['releaseDate']);
     final updatedAt = _asDateTime(data['updatedAt'], fallback: releaseDate);
 
+    // Once the marketplace has priced a listing, the seller's own prices are
+    // in the seller fields and the plain price fields hold what buyers pay.
+    // Before that (an older listing, or one saved a moment ago) the plain
+    // fields are still the seller's.
+    final priced =
+        data['sellerRetailPrice'] is num || data['sellerWholesalePrice'] is num;
+    final ownRetail = priced
+        ? _asDouble(data['sellerRetailPrice'])
+        : _asDouble(data['retailPrice'] ?? data['price']);
+    final ownWholesale = priced
+        ? _asDouble(data['sellerWholesalePrice'])
+        : _asDouble(data['wholesalePrice']);
+    final ownUnit = ownRetail > 0 ? ownRetail : ownWholesale;
+    final ownHighest = ownRetail > ownWholesale ? ownRetail : ownWholesale;
+
     return ProductItem(
       id: doc.id,
       sku: '${data['productId'] ?? ''}',
       title: '${data['productName'] ?? ''}',
       category: '${data['categoryName'] ?? 'General'}',
       description: '${data['productDescriptions'] ?? ''}',
-      price: _asDouble(data['priceTo'] ?? data['price']),
+      price: priced ? ownHighest : _asDouble(data['priceTo'] ?? data['price']),
       purchaseMode: '${data['purchaseMode'] ?? 'retail'}',
-      unitPrice: _asDouble(data['unitPrice'] ?? data['price']),
+      unitPrice:
+          priced ? ownUnit : _asDouble(data['unitPrice'] ?? data['price']),
       availableForRetail: data['availableForRetail'] as bool? ?? true,
       availableForWholesale: data['availableForWholesale'] as bool? ?? false,
-      retailPrice: _asDouble(data['retailPrice'] ?? data['price']),
-      wholesalePrice: _asDouble(data['wholesalePrice']),
+      retailPrice: ownRetail,
+      wholesalePrice: ownWholesale,
+      marketRetailPrice: priced ? _asDouble(data['retailPrice']) : 0,
+      marketWholesalePrice: priced ? _asDouble(data['wholesalePrice']) : 0,
       wholesaleMinQty: _asInt(data['wholesaleMinQty']) ?? 1,
       stock: _asInt(data['stock']) ?? _extractStock(data['color']),
       media: images,
       allowNegotiation: data['allowNegotiation'] as bool? ?? false,
       status: _resolveStatus(data),
-      metrics: const ProductMetrics(),
+      metrics: _extractMetrics(data),
       createdAt: releaseDate,
       updatedAt: updatedAt,
+      reviewNote: '${data['moderationStatus'] ?? ''}'.trim() == 'rejected'
+          ? '${data['rejectionReason'] ?? ''}'.trim()
+          : '',
+    );
+  }
+
+  /// Counters the marketplace keeps on the product. Nothing here is estimated:
+  /// a number the backend does not record is not shown.
+  ProductMetrics _extractMetrics(Map<String, dynamic> data) {
+    final rating = data['aggregateRating'];
+    final ratingMap = rating is Map ? rating : const {};
+    return ProductMetrics(
+      views: _asInt(data['viewer']) ?? 0,
+      orders: _asInt(data['num_order']) ?? 0,
+      reviews: _asInt(ratingMap['reviewCount']) ?? 0,
+      rating: _asDouble(ratingMap['ratingValue']),
     );
   }
 
@@ -193,15 +263,32 @@ class MarketplaceProductService {
         : seller.displayName.trim().isNotEmpty
             ? seller.displayName.trim()
             : seller.phoneNumber;
-    final category = product.category.trim().isEmpty
-        ? 'General'
-        : product.category.trim();
+    final category =
+        product.category.trim().isEmpty ? 'General' : product.category.trim();
     final productName = product.title.trim();
     final description = product.description.trim();
-    final basePrice = product.displayPrice;
-    final lowestPrice = product.lowestPrice > 0 ? product.lowestPrice : basePrice;
-    final highestPrice =
-        product.highestPrice > 0 ? product.highestPrice : basePrice;
+    // The seller's own prices go in the seller fields. The plain price
+    // fields are what buyers pay: the seller's price plus the Kariakoonline
+    // fee. The backend (`syncProductMarketPrice`) derives them again from the
+    // seller fields, so writing the seller's price here when the fee is not
+    // known yet is corrected within a moment.
+    final sellerRetail = product.availableForRetail ? product.retailPrice : 0.0;
+    final sellerWholesale =
+        product.availableForWholesale ? product.wholesalePrice : 0.0;
+    final marketRetail = sellerRetail > 0 && product.marketRetailPrice > 0
+        ? product.marketRetailPrice
+        : sellerRetail;
+    final marketWholesale =
+        sellerWholesale > 0 && product.marketWholesalePrice > 0
+            ? product.marketWholesalePrice
+            : sellerWholesale;
+    final basePrice = marketRetail > 0 ? marketRetail : marketWholesale;
+    final marketPrices = [marketRetail, marketWholesale]
+        .where((value) => value > 0)
+        .toList()
+      ..sort();
+    final lowestPrice = marketPrices.isEmpty ? basePrice : marketPrices.first;
+    final highestPrice = marketPrices.isEmpty ? basePrice : marketPrices.last;
     final priceValue = _formatPrice(basePrice);
     final moderationFields = _sellerModerationFields(product.status);
 
@@ -217,9 +304,10 @@ class MarketplaceProductService {
       'unitPrice': basePrice,
       'availableForRetail': product.availableForRetail,
       'availableForWholesale': product.availableForWholesale,
-      'retailPrice': product.availableForRetail ? product.retailPrice : 0,
-      'wholesalePrice':
-          product.availableForWholesale ? product.wholesalePrice : 0,
+      'retailPrice': marketRetail,
+      'wholesalePrice': marketWholesale,
+      'sellerRetailPrice': sellerRetail,
+      'sellerWholesalePrice': sellerWholesale,
       'wholesaleMinQty':
           product.availableForWholesale ? product.wholesaleMinQty : 1,
       'color': _buildColorData(product.stock),
@@ -242,10 +330,9 @@ class MarketplaceProductService {
             : seller.businessType.trim(),
         'name': sellerName,
       },
-      'min_order':
-          product.availableForWholesale && !product.availableForRetail
-              ? product.wholesaleMinQty
-              : 1,
+      'min_order': product.availableForWholesale && !product.availableForRetail
+          ? product.wholesaleMinQty
+          : 1,
       'approved': moderationFields['approved'],
       'firestore_id': firestoreId,
       'sellerStatus': moderationFields['sellerStatus'],

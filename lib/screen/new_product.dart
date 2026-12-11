@@ -8,12 +8,19 @@ import 'package:provider/provider.dart';
 
 import '../model/product_item.dart';
 import '../model/product_metrics.dart';
+import '../provider/credit_provider.dart';
 import '../provider/product_provider.dart';
+import '../utils/pricing.dart';
+import '../utils/utils.dart';
 import '../utils/style.dart';
 
 class NewProductScreen extends StatefulWidget {
   static const routeName = '/new-product';
-  const NewProductScreen({super.key});
+
+  /// Pass an existing listing to edit it instead of creating a new one.
+  const NewProductScreen({super.key, this.product});
+
+  final ProductItem? product;
 
   @override
   State<NewProductScreen> createState() => _NewProductScreenState();
@@ -39,10 +46,62 @@ class _NewProductScreenState extends State<NewProductScreen> {
   bool _isPicking = false;
   bool _isSaving = false;
 
+  ProductItem? get _editing => widget.product;
+  bool get _isEditing => _editing != null;
+  bool get _isLive => _editing?.status == ProductStatus.published;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _promptInitialPicker());
+    final product = _editing;
+    if (product == null) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _promptInitialPicker());
+      return;
+    }
+    _titleController.text = product.title;
+    _categoryController.text = product.category;
+    _descriptionController.text = product.description;
+    _stockController.text = '${product.stock}';
+    _availableForRetail = product.availableForRetail;
+    _availableForWholesale = product.availableForWholesale;
+    _allowNegotiation = product.allowNegotiation;
+    if (product.retailPrice > 0) {
+      _retailPriceController.text = _plainNumber(product.retailPrice);
+    }
+    if (product.wholesalePrice > 0) {
+      _wholesalePriceController.text = _plainNumber(product.wholesalePrice);
+    }
+    if (product.availableForWholesale) {
+      _wholesaleMinQtyController.text = '${product.wholesaleMinQty}';
+    }
+    _imagePaths.addAll(product.media);
+  }
+
+  String _plainNumber(double value) => value == value.roundToDouble()
+      ? value.toStringAsFixed(0)
+      : value.toStringAsFixed(2);
+
+  void _removeImage(int index) {
+    setState(() {
+      _imagePaths.removeAt(index);
+      if (_coverIndex >= _imagePaths.length) {
+        _coverIndex = _imagePaths.isEmpty ? 0 : _imagePaths.length - 1;
+      } else if (index < _coverIndex) {
+        _coverIndex -= 1;
+      }
+    });
+  }
+
+  /// Photos in the order they are saved: the chosen cover first.
+  List<String> _orderedImages() {
+    if (_imagePaths.isEmpty) return const [];
+    final cover = _imagePaths[_coverIndex];
+    return [
+      cover,
+      for (var i = 0; i < _imagePaths.length; i++)
+        if (i != _coverIndex) _imagePaths[i],
+    ];
   }
 
   void _promptInitialPicker() {
@@ -83,9 +142,6 @@ class _NewProductScreenState extends State<NewProductScreen> {
 
       setState(() {
         _imagePaths.addAll(selections.map((file) => file.path));
-        if (_imagePaths.isNotEmpty) {
-          _coverIndex = 0;
-        }
       });
     } on PlatformException catch (e) {
       if (!mounted) return;
@@ -111,7 +167,7 @@ class _NewProductScreenState extends State<NewProductScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('New Product'),
+        title: Text(_isEditing ? 'Edit Product' : 'New Product'),
       ),
       body: Form(
         key: _formKey,
@@ -159,12 +215,16 @@ class _NewProductScreenState extends State<NewProductScreen> {
               const SizedBox(height: 8),
               _buildTextField(
                 controller: _retailPriceController,
-                label: 'Retail price (TZS)',
+                label: 'Your retail price (TZS)',
                 keyboardType: TextInputType.number,
                 validator: (value) {
                   if (!_availableForRetail) return null;
                   return value == null || value.isEmpty ? 'Required' : null;
                 },
+              ),
+              BuyerPriceNote(
+                controller: _retailPriceController,
+                feePercent: context.watch<CreditProvider>().commissionPercent,
               ),
             ],
             const SizedBox(height: 12),
@@ -179,12 +239,16 @@ class _NewProductScreenState extends State<NewProductScreen> {
               const SizedBox(height: 8),
               _buildTextField(
                 controller: _wholesalePriceController,
-                label: 'Wholesale price per unit (TZS)',
+                label: 'Your wholesale price per unit (TZS)',
                 keyboardType: TextInputType.number,
                 validator: (value) {
                   if (!_availableForWholesale) return null;
                   return value == null || value.isEmpty ? 'Required' : null;
                 },
+              ),
+              BuyerPriceNote(
+                controller: _wholesalePriceController,
+                feePercent: context.watch<CreditProvider>().commissionPercent,
               ),
               const SizedBox(height: 12),
               _buildTextField(
@@ -224,28 +288,32 @@ class _NewProductScreenState extends State<NewProductScreen> {
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(color: sellerGreen.withValues(alpha: 0.14)),
               ),
-              child: const Row(
+              child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
+                  const Icon(
                     Icons.verified_outlined,
                     color: sellerGreen,
                   ),
-                  SizedBox(width: 12),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Marketplace review required',
-                          style: TextStyle(
+                          _isLive
+                              ? 'This listing is live'
+                              : 'Marketplace review required',
+                          style: const TextStyle(
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                        SizedBox(height: 4),
+                        const SizedBox(height: 4),
                         Text(
-                          'Every new product is submitted for moderation before it appears to buyers.',
-                          style: TextStyle(
+                          _isLive
+                              ? 'Changing stock or negotiation keeps it live. Changing photos, name, price or description sends it back for review, and buyers will not see it until it is approved again.'
+                              : 'Every product is checked by the marketplace before it appears to buyers.',
+                          style: const TextStyle(
                             color: sellerGray,
                             height: 1.5,
                           ),
@@ -287,7 +355,9 @@ class _NewProductScreenState extends State<NewProductScreen> {
                             width: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Text('Submit for Review'),
+                        : Text(
+                            _isEditing ? 'Save changes' : 'Submit for Review',
+                          ),
                   ),
                 ),
               ],
@@ -340,14 +410,14 @@ class _NewProductScreenState extends State<NewProductScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'Selected photos',
-              style: TextStyle(fontWeight: FontWeight.bold),
+            Text(
+              'Photos (${_imagePaths.length}) · tap one to make it the cover',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
             ),
             TextButton.icon(
               onPressed: _pickImages,
               icon: const Icon(Icons.add),
-              label: const Text('Add more'),
+              label: const Text('Add'),
             ),
           ],
         ),
@@ -377,6 +447,25 @@ class _NewProductScreenState extends State<NewProductScreen> {
                       fit: StackFit.expand,
                       children: [
                         _ProductImage(source: path),
+                        Align(
+                          alignment: Alignment.topRight,
+                          child: GestureDetector(
+                            onTap: () => _removeImage(index),
+                            child: Container(
+                              margin: const EdgeInsets.all(3),
+                              padding: const EdgeInsets.all(2),
+                              decoration: const BoxDecoration(
+                                color: Colors.black54,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                Icons.close,
+                                size: 13,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
                         if (isCover)
                           Align(
                             alignment: Alignment.bottomCenter,
@@ -478,38 +567,139 @@ class _NewProductScreenState extends State<NewProductScreen> {
       return;
     }
     final product = _buildProduct();
+    final provider = context.read<ProductProvider>();
+    final original = _editing;
+    var message = 'Product submitted for marketplace review.';
+
+    // A live listing stays live when only stock or negotiation changed.
+    final inventoryOnly =
+        original != null && _isLive && _onlyInventoryChanged(original, product);
+    if (original != null && _isLive && !inventoryOnly) {
+      final proceed = await _confirmResubmit();
+      if (proceed != true || !mounted) return;
+    }
+
     setState(() => _isSaving = true);
     try {
-      await context.read<ProductProvider>().addProduct(product);
+      if (original == null) {
+        await provider.addProduct(product);
+      } else if (inventoryOnly) {
+        await provider.updateInventory(
+          original.id,
+          stock: product.stock,
+          allowNegotiation: product.allowNegotiation,
+        );
+        message = 'Saved. Your listing is still live.';
+      } else {
+        await provider.updateProduct(product);
+        message = 'Saved and sent for marketplace review.';
+      }
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(error.toString().replaceFirst('Exception: ', ''))),
+          content: Text(
+            original == null
+                ? error.toString().replaceFirst('Exception: ', '')
+                : 'Could not save your changes. Check your connection and try again.',
+          ),
+        ),
       );
       setState(() => _isSaving = false);
       return;
     }
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-          content: Text('Product submitted for marketplace review.')),
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+    Navigator.of(context).pop(true);
+  }
+
+  bool _onlyInventoryChanged(ProductItem before, ProductItem after) {
+    bool sameList(List<String> a, List<String> b) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+
+    return before.title.trim() == after.title.trim() &&
+        before.category.trim() == after.category.trim() &&
+        before.description.trim() == after.description.trim() &&
+        before.availableForRetail == after.availableForRetail &&
+        before.availableForWholesale == after.availableForWholesale &&
+        (!after.availableForRetail ||
+            before.retailPrice == after.retailPrice) &&
+        (!after.availableForWholesale ||
+            (before.wholesalePrice == after.wholesalePrice &&
+                before.wholesaleMinQty == after.wholesaleMinQty)) &&
+        sameList(before.media, after.media);
+  }
+
+  Future<bool?> _confirmResubmit() {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Send for review again?'),
+        content: const Text(
+          'You changed details buyers see. The listing will be hidden from buyers until the marketplace approves it again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Keep editing'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Save and send'),
+          ),
+        ],
+      ),
     );
-    Navigator.of(context).pop();
   }
 
   ProductItem _buildProduct() {
     final retailPrice = double.tryParse(_retailPriceController.text) ?? 0;
-    final wholesalePrice =
-        double.tryParse(_wholesalePriceController.text) ?? 0;
-    final wholesaleMinQty =
-        int.tryParse(_wholesaleMinQtyController.text) ?? 1;
-    final purchaseMode = _availableForWholesale && !_availableForRetail
-        ? 'wholesale'
-        : 'retail';
+    final wholesalePrice = double.tryParse(_wholesalePriceController.text) ?? 0;
+    final wholesaleMinQty = int.tryParse(_wholesaleMinQtyController.text) ?? 1;
+    final purchaseMode =
+        _availableForWholesale && !_availableForRetail ? 'wholesale' : 'retail';
     final unitPrice = _availableForRetail
         ? retailPrice
         : (_availableForWholesale ? wholesalePrice : 0.0);
+    // What buyers will pay: the seller's price plus the Kariakoonline fee.
+    // The backend works it out again when the listing is saved.
+    final feePercent = context.read<CreditProvider>().commissionPercent;
+    final marketRetail = _availableForRetail
+        ? marketPriceFor(retailPrice, feePercent).toDouble()
+        : 0.0;
+    final marketWholesale = _availableForWholesale
+        ? marketPriceFor(wholesalePrice, feePercent).toDouble()
+        : 0.0;
+    final original = _editing;
+    if (original != null) {
+      return original.copyWith(
+        title: _titleController.text,
+        category: _categoryController.text,
+        description: _descriptionController.text,
+        price: unitPrice,
+        purchaseMode: purchaseMode,
+        unitPrice: unitPrice,
+        availableForRetail: _availableForRetail,
+        availableForWholesale: _availableForWholesale,
+        retailPrice: _availableForRetail ? retailPrice : 0,
+        wholesalePrice: _availableForWholesale ? wholesalePrice : 0,
+        marketRetailPrice: marketRetail,
+        marketWholesalePrice: marketWholesale,
+        wholesaleMinQty: _availableForWholesale ? wholesaleMinQty : 1,
+        stock: int.tryParse(_stockController.text) ?? 0,
+        media: _orderedImages(),
+        allowNegotiation: _allowNegotiation,
+        // A content edit always goes back to the marketplace.
+        status: ProductStatus.pending,
+        reviewNote: '',
+      );
+    }
     return ProductItem(
       id: '',
       sku: '',
@@ -523,9 +713,11 @@ class _NewProductScreenState extends State<NewProductScreen> {
       availableForWholesale: _availableForWholesale,
       retailPrice: retailPrice,
       wholesalePrice: wholesalePrice,
+      marketRetailPrice: marketRetail,
+      marketWholesalePrice: marketWholesale,
       wholesaleMinQty: wholesaleMinQty,
       stock: int.tryParse(_stockController.text) ?? 0,
-      media: List<String>.from(_imagePaths),
+      media: _orderedImages(),
       allowNegotiation: _allowNegotiation,
       status: ProductStatus.pending,
       metrics: const ProductMetrics(),
@@ -559,8 +751,7 @@ class _NewProductScreenState extends State<NewProductScreen> {
 
   String _previewPricingLabel() {
     final retailPrice = double.tryParse(_retailPriceController.text) ?? 0;
-    final wholesalePrice =
-        double.tryParse(_wholesalePriceController.text) ?? 0;
+    final wholesalePrice = double.tryParse(_wholesalePriceController.text) ?? 0;
 
     if (_availableForRetail &&
         _availableForWholesale &&
@@ -616,7 +807,8 @@ class _InstagramPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final resolvedTitle = title.isEmpty ? 'Fresh Kariakoo drop' : title.trim();
-    final resolvedPrice = pricingLabel.trim().isEmpty ? 'Set price' : pricingLabel;
+    final resolvedPrice =
+        pricingLabel.trim().isEmpty ? 'Set price' : pricingLabel;
     final resolvedCategory =
         category.isEmpty ? 'Category' : '#${category.replaceAll(' ', '')}';
     final hasImage = images.isNotEmpty;
@@ -850,6 +1042,67 @@ class _ProductImage extends StatelessWidget {
     return Image.file(
       File(source),
       fit: fit,
+    );
+  }
+}
+
+/// Under a price field: what buyers will see for the price typed above, and
+/// how it splits. Hidden while there is no price or no fee.
+class BuyerPriceNote extends StatelessWidget {
+  const BuyerPriceNote({
+    super.key,
+    required this.controller,
+    required this.feePercent,
+  });
+
+  final TextEditingController controller;
+  final double feePercent;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final own = double.tryParse(value.text.replaceAll(',', '').trim()) ?? 0;
+        if (own <= 0 || feePercent <= 0) return const SizedBox.shrink();
+        final market = marketPriceFor(own, feePercent);
+        final fee = feeFor(own, feePercent);
+        return Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: sellerGreen.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Buyers will see ${formatShillings(market)}',
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: sellerBlack,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Your price ${formatShillings(own)} + '
+                '${formatPercent(feePercent)}% Kariakoonline fee '
+                '${formatShillings(fee)}. The buyer pays you '
+                '${formatShillings(market)}; you keep ${formatShillings(own)} '
+                'and owe Kariakoonline ${formatShillings(fee)} per unit sold.',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.35,
+                  color: Colors.grey.shade800,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

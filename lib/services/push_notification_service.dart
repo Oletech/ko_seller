@@ -178,54 +178,71 @@ class PushNotificationService {
           DateTime.tryParse('${data['createdAt'] ?? ''}') ?? DateTime.now(),
       orderId: '${data['orderId'] ?? ''}',
       orderDocumentId: '${data['orderDocumentId'] ?? ''}',
-      targetTab: _resolveTargetTab(data),
+      targetTab: resolveNotificationTargetTab(data),
       action: '${data['action'] ?? data['event'] ?? ''}',
     );
   }
+}
 
-  int? _resolveTargetTab(Map<String, dynamic> data) {
-    final rawTab = data['targetTab'] ?? data['tab'];
-    if (rawTab is int) return rawTab;
-
-    final normalizedTab = '$rawTab'.trim().toLowerCase();
-    switch (normalizedTab) {
-      case '0':
-      case 'home':
-        return 0;
-      case '1':
-      case 'order':
-      case 'orders':
-        return 1;
-      case '2':
-      case 'shipping':
-      case 'delivery':
-        return 2;
-      case '3':
-      case 'account':
-      case 'settings':
-        return 3;
-    }
-
-    final status =
-        '${data['status'] ?? data['orderStatus'] ?? ''}'.trim().toLowerCase();
-    final action =
-        '${data['action'] ?? data['event'] ?? ''}'.trim().toLowerCase();
-
-    if (status == 'outfordelivery' ||
-        status == 'delivered' ||
-        status == 'preparingshipment' ||
-        status == 'escrowfunded' ||
-        action.contains('shipping') ||
-        action.contains('delivery')) {
-      return 2;
-    }
-
-    if ('${data['orderId'] ?? data['orderDocumentId'] ?? ''}'
-        .trim()
-        .isNotEmpty) {
+/// Which bottom tab a push opens: 0 home, 1 orders, 2 shipping, 3 account.
+int? resolveNotificationTargetTab(Map<String, dynamic> data) {
+  // These say where they belong better than the backend's tab number:
+  // a payment to confirm or a problem report is seen on the order (Orders
+  // tab, and home.dart opens the order sheet), and the
+  // store's reviews are on the Account tab.
+  switch ('${data['action'] ?? data['event'] ?? data['type'] ?? ''}'.trim()) {
+    case 'payment_submitted':
+    // The buyer reported a problem: the order shows it and what to do.
+    case 'problem_reported':
+    case 'problem_resolved':
+    // The buyer answered "some items are not available": the order shows
+    // whether it is now accepted or cancelled.
+    case 'item_change_accepted':
+    case 'item_change_declined':
       return 1;
-    }
-
-    return null;
+    case 'order_reviewed':
+      return 3;
   }
+
+  final rawTab = data['targetTab'] ?? data['tab'];
+  if (rawTab is int) return rawTab;
+
+  final normalizedTab = '$rawTab'.trim().toLowerCase();
+  switch (normalizedTab) {
+    case '0':
+    case 'home':
+      return 0;
+    case '1':
+    case 'order':
+    case 'orders':
+      return 1;
+    case '2':
+    case 'shipping':
+    case 'delivery':
+      return 2;
+    case '3':
+    case 'account':
+    case 'settings':
+      return 3;
+  }
+
+  final status =
+      '${data['status'] ?? data['orderStatus'] ?? ''}'.trim().toLowerCase();
+  final action =
+      '${data['action'] ?? data['event'] ?? ''}'.trim().toLowerCase();
+
+  if (status == 'outfordelivery' ||
+      status == 'delivered' ||
+      status == 'preparingshipment' ||
+      status == 'escrowfunded' ||
+      action.contains('shipping') ||
+      action.contains('delivery')) {
+    return 2;
+  }
+
+  if ('${data['orderId'] ?? data['orderDocumentId'] ?? ''}'.trim().isNotEmpty) {
+    return 1;
+  }
+
+  return null;
 }

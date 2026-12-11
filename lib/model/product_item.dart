@@ -16,8 +16,16 @@ class ProductItem extends Equatable {
   final double unitPrice;
   final bool availableForRetail;
   final bool availableForWholesale;
+
+  /// What the seller is paid per unit. [price] and [unitPrice] are the
+  /// seller's too.
   final double retailPrice;
   final double wholesalePrice;
+
+  /// What a buyer pays per unit: the seller's price plus the Kariakoonline
+  /// fee. 0 when the marketplace has not priced the listing yet.
+  final double marketRetailPrice;
+  final double marketWholesalePrice;
   final int wholesaleMinQty;
   final int stock;
   final List<String> media;
@@ -26,6 +34,9 @@ class ProductItem extends Equatable {
   final ProductMetrics metrics;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// Why the marketplace sent the listing back, when it did. Empty otherwise.
+  final String reviewNote;
 
   const ProductItem({
     required this.id,
@@ -48,6 +59,9 @@ class ProductItem extends Equatable {
     required this.metrics,
     required this.createdAt,
     required this.updatedAt,
+    this.reviewNote = '',
+    this.marketRetailPrice = 0,
+    this.marketWholesalePrice = 0,
   });
 
   factory ProductItem.empty() {
@@ -87,6 +101,15 @@ class ProductItem extends Equatable {
     if (availableForRetail) return 'retail';
     if (availableForWholesale) return 'wholesale';
     return 'retail';
+  }
+
+  /// The price buyers see for this listing, or 0 if not known yet.
+  double get marketDisplayPrice {
+    if (availableForRetail && marketRetailPrice > 0) return marketRetailPrice;
+    if (availableForWholesale && marketWholesalePrice > 0) {
+      return marketWholesalePrice;
+    }
+    return 0;
   }
 
   double get displayPrice {
@@ -141,6 +164,9 @@ class ProductItem extends Equatable {
     ProductMetrics? metrics,
     DateTime? createdAt,
     DateTime? updatedAt,
+    String? reviewNote,
+    double? marketRetailPrice,
+    double? marketWholesalePrice,
   }) {
     return ProductItem(
       id: id ?? this.id,
@@ -164,6 +190,9 @@ class ProductItem extends Equatable {
       metrics: metrics ?? this.metrics,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      reviewNote: reviewNote ?? this.reviewNote,
+      marketRetailPrice: marketRetailPrice ?? this.marketRetailPrice,
+      marketWholesalePrice: marketWholesalePrice ?? this.marketWholesalePrice,
     );
   }
 
@@ -189,6 +218,9 @@ class ProductItem extends Equatable {
       'metrics': metrics.toJson(),
       'createdAt': createdAt.toIso8601String(),
       'updatedAt': updatedAt.toIso8601String(),
+      'reviewNote': reviewNote,
+      'marketRetailPrice': marketRetailPrice,
+      'marketWholesalePrice': marketWholesalePrice,
     };
   }
 
@@ -201,14 +233,12 @@ class ProductItem extends Equatable {
       description: json['description'] as String? ?? '',
       price: (json['price'] as num?)?.toDouble() ?? 0,
       purchaseMode: json['purchaseMode'] as String? ?? 'retail',
-      unitPrice:
-          (json['unitPrice'] as num?)?.toDouble() ??
+      unitPrice: (json['unitPrice'] as num?)?.toDouble() ??
           (json['price'] as num?)?.toDouble() ??
           0,
       availableForRetail: json['availableForRetail'] as bool? ?? true,
       availableForWholesale: json['availableForWholesale'] as bool? ?? false,
-      retailPrice:
-          (json['retailPrice'] as num?)?.toDouble() ??
+      retailPrice: (json['retailPrice'] as num?)?.toDouble() ??
           (json['price'] as num?)?.toDouble() ??
           0,
       wholesalePrice: (json['wholesalePrice'] as num?)?.toDouble() ?? 0,
@@ -227,6 +257,10 @@ class ProductItem extends Equatable {
           DateTime.now(),
       updatedAt: DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
           DateTime.now(),
+      reviewNote: json['reviewNote'] as String? ?? '',
+      marketRetailPrice: (json['marketRetailPrice'] as num?)?.toDouble() ?? 0,
+      marketWholesalePrice:
+          (json['marketWholesalePrice'] as num?)?.toDouble() ?? 0,
     );
   }
 
@@ -252,5 +286,8 @@ class ProductItem extends Equatable {
         metrics,
         createdAt,
         updatedAt,
+        marketRetailPrice,
+        marketWholesalePrice,
+        reviewNote,
       ];
 }
