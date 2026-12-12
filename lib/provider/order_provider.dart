@@ -46,6 +46,18 @@ class OrderProvider extends ChangeNotifier {
     return byOrder.values.toList(growable: false);
   }
 
+  /// Hub orders whose items the store still has to get to the hub, one row
+  /// per order.
+  List<SellerOrder> get hubHandoversDue {
+    final byOrder = <String, SellerOrder>{};
+    for (final order in orders) {
+      if (order.needsHubHandover) {
+        byOrder.putIfAbsent(order.orderDocumentId, () => order);
+      }
+    }
+    return byOrder.values.toList(growable: false);
+  }
+
   int get activeOrders =>
       _orders.where((order) => order.isOpenLifecycle).length;
 
@@ -358,6 +370,15 @@ class OrderProvider extends ChangeNotifier {
         note: note,
       ),
       'Imeshindikana kutuma jibu lako. Jaribu tena.',
+    );
+  }
+
+  /// Hub delivery: asks Kariakoonline to collect this order's items.
+  Future<bool> requestHubPickup(String orderId) {
+    return _runOrderAction(
+      orderId,
+      (docId) => _remoteService.requestHubPickup(docId),
+      'Imeshindikana kuomba mkusanyaji. Jaribu tena.',
     );
   }
 

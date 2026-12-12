@@ -2,8 +2,10 @@ import 'package:equatable/equatable.dart';
 import 'package:uuid/uuid.dart';
 
 import 'escrow_payment.dart';
+import 'hub_handover.dart';
 import 'order_item_change.dart';
 
+export 'hub_handover.dart';
 export 'order_item_change.dart';
 
 enum OrderStatus {
@@ -445,6 +447,17 @@ class SellerOrder extends Equatable {
   /// Lines taken off the order once the buyer agreed to the change.
   final List<OrderLine> removedProducts;
 
+  /// `hub` when Kariakoonline ships this order from its hub (the store hands
+  /// its items to the hub); `seller` or empty when the store delivers.
+  final String fulfillment;
+
+  /// The hub parcel this order is part of (the checkout group).
+  final String shipmentId;
+
+  /// Where the store's items are on the way to the hub; null when the order
+  /// carries none (not a hub order, or not set yet).
+  final HubHandover? hubHandover;
+
   const SellerOrder({
     required this.id,
     this.orderDocumentId = '',
@@ -482,6 +495,9 @@ class SellerOrder extends Equatable {
     this.lines = const [],
     this.itemChange,
     this.removedProducts = const [],
+    this.fulfillment = '',
+    this.shipmentId = '',
+    this.hubHandover,
   });
 
   double get total => product.price * quantity;
@@ -544,6 +560,41 @@ class SellerOrder extends Equatable {
       status != OrderStatus.cancelled &&
       (paymentProof.status == OrderProofStatus.submitted ||
           paymentStatus == 'payment_submitted');
+
+  /// Kariakoonline ships this order from its hub; the store's own delivery
+  /// steps (packed, on the way, delivered) do not apply.
+  bool get isHub => fulfillment == 'hub';
+
+  /// The store confirmed the buyer paid it (`paid_to_seller`).
+  bool get isPaymentConfirmed =>
+      isPaid ||
+      paymentStatus == 'paid_to_seller' ||
+      paymentProof.status == OrderProofStatus.verified;
+
+  /// When the store confirmed the buyer's payment, if known.
+  DateTime? get paymentConfirmedAt => paymentProof.verifiedAt;
+
+  /// Where a hub order stands for the store; null for any other order.
+  HubHandoverStage? get hubStage {
+    if (!isHub) return null;
+    return hubHandoverStage(
+      paymentConfirmed: isPaymentConfirmed,
+      status: hubHandover?.status ?? '',
+    );
+  }
+
+  /// A live hub order whose items the store still has to get to the hub
+  /// ("Peleka kituoni").
+  bool get needsHubHandover {
+    if (!isHub || status == OrderStatus.cancelled) return false;
+    if (status == OrderStatus.delivered || status == OrderStatus.completed) {
+      return false;
+    }
+    final stage = hubStage;
+    return stage == HubHandoverStage.waiting ||
+        stage == HubHandoverStage.pickupRequested ||
+        stage == HubHandoverStage.missing;
+  }
 
   bool get isAwaitingBuyerPayment =>
       !isDirect && status == OrderStatus.awaitingPayment && !isPaid;
@@ -627,6 +678,9 @@ class SellerOrder extends Equatable {
     List<OrderLine>? lines,
     OrderItemChange? itemChange,
     List<OrderLine>? removedProducts,
+    String? fulfillment,
+    String? shipmentId,
+    HubHandover? hubHandover,
   }) {
     return SellerOrder(
       id: id ?? this.id,
@@ -666,6 +720,9 @@ class SellerOrder extends Equatable {
       lines: lines ?? this.lines,
       itemChange: itemChange ?? this.itemChange,
       removedProducts: removedProducts ?? this.removedProducts,
+      fulfillment: fulfillment ?? this.fulfillment,
+      shipmentId: shipmentId ?? this.shipmentId,
+      hubHandover: hubHandover ?? this.hubHandover,
     );
   }
 
@@ -707,6 +764,9 @@ class SellerOrder extends Equatable {
       'lines': lines.map((e) => e.toJson()).toList(),
       'itemChange': itemChange?.toJson(),
       'removedProducts': removedProducts.map((e) => e.toJson()).toList(),
+      'fulfillment': fulfillment,
+      'shipmentId': shipmentId,
+      'hubHandover': hubHandover?.toJson(),
     };
   }
 
@@ -775,6 +835,12 @@ class SellerOrder extends Equatable {
       removedProducts: (json['removedProducts'] as List<dynamic>? ?? [])
           .map((e) => OrderLine.fromJson(Map<String, dynamic>.from(e)))
           .toList(),
+      fulfillment: json['fulfillment'] as String? ?? '',
+      shipmentId: json['shipmentId'] as String? ?? '',
+      hubHandover: json['hubHandover'] == null
+          ? null
+          : HubHandover.fromJson(
+              Map<String, dynamic>.from(json['hubHandover'])),
     );
   }
 
@@ -886,5 +952,8 @@ class SellerOrder extends Equatable {
         lines,
         itemChange,
         removedProducts,
+        fulfillment,
+        shipmentId,
+        hubHandover,
       ];
 }

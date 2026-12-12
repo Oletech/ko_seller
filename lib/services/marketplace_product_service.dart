@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/foundation.dart';
 
+import '../model/parcel_info.dart';
 import '../model/product_item.dart';
 import '../model/product_metrics.dart';
 import '../model/seller_profile.dart';
@@ -168,17 +170,43 @@ class MarketplaceProductService {
     String firestoreId, {
     required int stock,
     required bool allowNegotiation,
+    String parcelSize = defaultParcelSize,
+    bool fragile = false,
+    double? weightKg,
   }) async {
     await _sessionService.ensureSignedIn();
     await _products.doc(firestoreId).set(
-      {
-        'color': _buildColorData(stock),
-        'stock': stock,
-        'allowNegotiation': allowNegotiation,
-        'updatedAt': FieldValue.serverTimestamp(),
-      },
-      SetOptions(merge: true),
-    );
+          inventoryFields(
+            stock: stock,
+            allowNegotiation: allowNegotiation,
+            parcelSize: parcelSize,
+            fragile: fragile,
+            weightKg: weightKg,
+          ),
+          SetOptions(merge: true),
+        );
+  }
+
+  /// What [updateInventory] writes. Parcel info (hub delivery) is allowed
+  /// on a live listing too: `parcelSize`, `fragile`, and `weightKg` (> 0,
+  /// at most 1000) or no `weightKg` at all, so an emptied weight is deleted.
+  @visibleForTesting
+  Map<String, dynamic> inventoryFields({
+    required int stock,
+    required bool allowNegotiation,
+    String parcelSize = defaultParcelSize,
+    bool fragile = false,
+    double? weightKg,
+  }) {
+    return {
+      'color': _buildColorData(stock),
+      'stock': stock,
+      'allowNegotiation': allowNegotiation,
+      'parcelSize': normalizeParcelSize(parcelSize),
+      'fragile': fragile,
+      'weightKg': (weightKg ?? 0) > 0 ? weightKg : FieldValue.delete(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
   }
 
   Future<void> removeProduct(String firestoreId) async {
@@ -234,6 +262,11 @@ class MarketplaceProductService {
       reviewNote: '${data['moderationStatus'] ?? ''}'.trim() == 'rejected'
           ? '${data['rejectionReason'] ?? ''}'.trim()
           : '',
+      // Hub delivery: older products have none of these yet.
+      parcelSize: normalizeParcelSize(data['parcelSize']),
+      fragile: data['fragile'] == true,
+      weightKg:
+          _asDouble(data['weightKg']) > 0 ? _asDouble(data['weightKg']) : null,
     );
   }
 
@@ -339,6 +372,13 @@ class MarketplaceProductService {
       'moderationStatus': moderationFields['moderationStatus'],
       'allowNegotiation': product.allowNegotiation,
       'stock': product.stock,
+      // Parcel info for hub delivery (contract: hub delivery, section 2).
+      'parcelSize': normalizeParcelSize(product.parcelSize),
+      'fragile': product.fragile,
+      if ((product.weightKg ?? 0) > 0)
+        'weightKg': product.weightKg
+      else if (isUpdate)
+        'weightKg': FieldValue.delete(),
       'updatedAt': FieldValue.serverTimestamp(),
       if (moderationFields['submittedAt'] != null)
         'submittedAt': moderationFields['submittedAt'],

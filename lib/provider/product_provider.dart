@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import '../model/parcel_info.dart';
 import '../model/product_item.dart';
 import '../model/seller_profile.dart';
 import '../services/local_storage_service.dart';
@@ -200,6 +201,9 @@ class ProductProvider extends ChangeNotifier {
     String productId, {
     required int stock,
     required bool allowNegotiation,
+    String parcelSize = defaultParcelSize,
+    bool fragile = false,
+    double? weightKg,
   }) async {
     final index = _products.indexWhere((element) => element.id == productId);
     if (index == -1) return;
@@ -207,12 +211,19 @@ class ProductProvider extends ChangeNotifier {
       productId,
       stock: stock,
       allowNegotiation: allowNegotiation,
+      parcelSize: parcelSize,
+      fragile: fragile,
+      weightKg: weightKg,
     );
     final at = _products.indexWhere((element) => element.id == productId);
     if (at != -1) {
       _products[at] = _products[at].copyWith(
         stock: stock,
         allowNegotiation: allowNegotiation,
+        parcelSize: normalizeParcelSize(parcelSize),
+        fragile: fragile,
+        weightKg: weightKg,
+        clearWeightKg: (weightKg ?? 0) <= 0,
         updatedAt: DateTime.now(),
       );
     }

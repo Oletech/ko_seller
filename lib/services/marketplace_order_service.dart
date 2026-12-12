@@ -92,6 +92,19 @@ MarketplaceOrderException marketplaceOrderError({
       return const MarketplaceOrderException(
         'Bidhaa ulizochagua hazilingani na oda hii. Funga kisha jaribu tena.',
       );
+    // "Omba mkusanyaji" (`requestHubPickup`).
+    case 'not_hub':
+      return const MarketplaceOrderException(
+        'Oda hii haisafirishwi kupitia Kituo cha Kariakoonline. Mfikishie mnunuzi kama kawaida.',
+      );
+    case 'not_paid':
+      return const MarketplaceOrderException(
+        'Bado hujathibitisha malipo ya mnunuzi. Thibitisha kwanza kwamba umepokea pesa, kisha omba mkusanyaji.',
+      );
+    case 'already_received':
+      return const MarketplaceOrderException(
+        'Kituo cha Kariakoonline tayari kimepokea bidhaa za oda hii.',
+      );
   }
   switch (code) {
     case 'permission-denied':
@@ -324,6 +337,17 @@ class MarketplaceOrderService {
     );
   }
 
+  /// Hub delivery: asks Kariakoonline to send a collector for this hub
+  /// order's items (`requestHubPickup`). Refused with `not_hub`, `not_paid`
+  /// or `already_received`.
+  Future<void> requestHubPickup(String orderDocumentId) {
+    return _callMapped(
+      'requestHubPickup',
+      {'orderId': orderDocumentId},
+      fallback: 'Imeshindikana kuomba mkusanyaji',
+    );
+  }
+
   /// Like [_call], but a refusal becomes a Swahili message through
   /// [marketplaceOrderError].
   Future<void> _callMapped(
@@ -468,9 +492,16 @@ class MarketplaceOrderService {
     }
 
     orderData['id'] = orderDocumentId;
-    // The order is copied whole into `rawOrder`; take the item change from
-    // the projection itself too, in case it is carried there.
-    for (final key in const ['itemChange', 'removedProducts']) {
+    // The order is copied whole into `rawOrder`; take the item change and
+    // the hub delivery fields from the projection itself too, in case they
+    // are carried there.
+    for (final key in const [
+      'itemChange',
+      'removedProducts',
+      'fulfillment',
+      'shipmentId',
+      'hubHandover',
+    ]) {
       if (orderData[key] == null && data[key] != null) {
         orderData[key] = data[key];
       }
@@ -604,6 +635,12 @@ class MarketplaceOrderService {
       ),
       removedProducts: OrderLine.listFrom(
         orderData['removedProducts'],
+      ),
+      fulfillment: _firstNonEmpty(['${orderData['fulfillment'] ?? ''}']),
+      shipmentId: _firstNonEmpty(['${orderData['shipmentId'] ?? ''}']),
+      hubHandover: HubHandover.fromMap(
+        orderData['hubHandover'],
+        parseDate: _tryDateTime,
       ),
     );
   }

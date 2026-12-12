@@ -1,6 +1,7 @@
 import 'package:equatable/equatable.dart';
 import 'package:uuid/uuid.dart';
 
+import 'parcel_info.dart';
 import 'product_metrics.dart';
 
 enum ProductStatus { draft, pending, published, archived }
@@ -38,6 +39,16 @@ class ProductItem extends Equatable {
   /// Why the marketplace sent the listing back, when it did. Empty otherwise.
   final String reviewNote;
 
+  /// `small`, `medium`, `large` or `heavy` (see parcel_info.dart). Older
+  /// products without one read as `medium`.
+  final String parcelSize;
+
+  /// Breaks easily: the hub packs it with extra care.
+  final bool fragile;
+
+  /// Weight of one unit in kg, when the seller gave it (> 0).
+  final double? weightKg;
+
   const ProductItem({
     required this.id,
     required this.sku,
@@ -62,6 +73,9 @@ class ProductItem extends Equatable {
     this.reviewNote = '',
     this.marketRetailPrice = 0,
     this.marketWholesalePrice = 0,
+    this.parcelSize = defaultParcelSize,
+    this.fragile = false,
+    this.weightKg,
   });
 
   factory ProductItem.empty() {
@@ -167,6 +181,10 @@ class ProductItem extends Equatable {
     String? reviewNote,
     double? marketRetailPrice,
     double? marketWholesalePrice,
+    String? parcelSize,
+    bool? fragile,
+    double? weightKg,
+    bool clearWeightKg = false,
   }) {
     return ProductItem(
       id: id ?? this.id,
@@ -193,6 +211,9 @@ class ProductItem extends Equatable {
       reviewNote: reviewNote ?? this.reviewNote,
       marketRetailPrice: marketRetailPrice ?? this.marketRetailPrice,
       marketWholesalePrice: marketWholesalePrice ?? this.marketWholesalePrice,
+      parcelSize: parcelSize ?? this.parcelSize,
+      fragile: fragile ?? this.fragile,
+      weightKg: clearWeightKg ? null : (weightKg ?? this.weightKg),
     );
   }
 
@@ -221,6 +242,9 @@ class ProductItem extends Equatable {
       'reviewNote': reviewNote,
       'marketRetailPrice': marketRetailPrice,
       'marketWholesalePrice': marketWholesalePrice,
+      'parcelSize': parcelSize,
+      'fragile': fragile,
+      'weightKg': weightKg,
     };
   }
 
@@ -261,6 +285,9 @@ class ProductItem extends Equatable {
       marketRetailPrice: (json['marketRetailPrice'] as num?)?.toDouble() ?? 0,
       marketWholesalePrice:
           (json['marketWholesalePrice'] as num?)?.toDouble() ?? 0,
+      parcelSize: normalizeParcelSize(json['parcelSize']),
+      fragile: json['fragile'] as bool? ?? false,
+      weightKg: (json['weightKg'] as num?)?.toDouble(),
     );
   }
 
@@ -289,5 +316,8 @@ class ProductItem extends Equatable {
         marketRetailPrice,
         marketWholesalePrice,
         reviewNote,
+        parcelSize,
+        fragile,
+        weightKg,
       ];
 }

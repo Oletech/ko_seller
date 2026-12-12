@@ -199,6 +199,9 @@ int? resolveNotificationTargetTab(Map<String, dynamic> data) {
     // whether it is now accepted or cancelled.
     case 'item_change_accepted':
     case 'item_change_declined':
+    // Hub delivery: the hub received this store's items, or did not.
+    case 'hub_received':
+    case 'hub_missing':
       return 1;
     case 'order_reviewed':
       return 3;

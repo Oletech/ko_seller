@@ -5,9 +5,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../model/order_item.dart';
 import '../provider/credit_provider.dart';
 import '../provider/order_provider.dart';
+import '../services/delivery_config_service.dart';
 import '../utils/style.dart';
 import '../utils/utils.dart';
 import 'credit.dart';
+import 'hub_handover_card.dart';
 
 /// Badge on an order whose buyer sent proof of payment the seller has not
 /// answered yet.
@@ -27,6 +29,14 @@ String directOrderLabel(SellerOrder order) {
   if (order.hasOpenItemChange) return 'Inasubiri mnunuzi';
   if (order.needsAcceptance) return 'Inasubiri ukubali';
   if (order.hasOpenProblem) return 'Tatizo limeripotiwa';
+  // Hub delivery: once paid, what matters is getting the items to the hub
+  // ("Peleka kituoni").
+  if (order.isHub &&
+      order.status != OrderStatus.delivered &&
+      order.status != OrderStatus.completed) {
+    final chip = hubHandoverChip(order.hubStage!);
+    if (chip != null) return chip;
+  }
   switch (order.status) {
     case OrderStatus.escrowFunded:
       return 'Imekubaliwa';
@@ -46,6 +56,11 @@ Color directOrderColor(SellerOrder order) {
   if (order.status == OrderStatus.cancelled) return Colors.grey;
   if (order.needsAcceptance || order.hasOpenProblem) {
     return Colors.orange.shade800;
+  }
+  if (order.needsHubHandover) {
+    return order.hubStage == HubHandoverStage.missing
+        ? sellerRed
+        : Colors.orange.shade800;
   }
   if (order.status == OrderStatus.completed ||
       order.status == OrderStatus.delivered) {
@@ -69,6 +84,49 @@ class DirectOrderSheet extends StatefulWidget {
 class _DirectOrderSheetState extends State<DirectOrderSheet> {
   bool _busy = false;
   String? _error;
+
+  /// The hub's details for a hub order (`marketplace_config/delivery`);
+  /// the contract defaults until the doc is read.
+  DeliveryHubConfig _hubConfig =
+      DeliveryConfigService.cached ?? DeliveryHubConfig.defaults;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.order.isHub) _loadHubConfig();
+  }
+
+  Future<void> _loadHubConfig() async {
+    final config = await DeliveryConfigService().load();
+    if (!mounted) return;
+    setState(() => _hubConfig = config);
+  }
+
+  Future<void> _requestHubPickup(SellerOrder order) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Omba mkusanyaji?'),
+        content: const Text(
+          'Kariakoonline itatuma mtu kuchukua bidhaa za oda hii dukani '
+          'kwako. Ziandae zikiwa zimefungwa vizuri.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Rudi'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: sellerGreen),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Omba'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _run((orders) => orders.requestHubPickup(order.id));
+  }
 
   Future<void> _run(Future<bool> Function(OrderProvider orders) action) async {
     if (_busy) return;
@@ -484,6 +542,16 @@ class _DirectOrderSheetState extends State<DirectOrderSheet> {
         ),
       ),
       const SizedBox(height: 12),
+      if (order.isHub) ...[
+        _Note(
+          icon: Icons.warehouse_outlined,
+          color: sellerGreen,
+          text: 'Mnunuzi yuko mkoani. Ukikubali na akakulipa, utapeleka '
+              'bidhaa kwenye Kituo cha Kariakoonline ndani ya saa '
+              '${_hubConfig.handoverHours}, si kwa mnunuzi.',
+        ),
+        const SizedBox(height: 8),
+      ],
       const _Note(
         icon: Icons.lock_outline,
         color: sellerGray,
@@ -580,7 +648,53 @@ class _DirectOrderSheetState extends State<DirectOrderSheet> {
     ];
   }
 
+  /// A hub order after acceptance: the store gets paid, then takes the
+  /// items to the hub. Its own delivery steps are not used.
+  List<Widget> _acceptedHub(SellerOrder order) {
+    final waiting = order.awaitsPaymentConfirmation;
+    final phone = _hubConfig.hubPhone.trim();
+    return [
+      if (ItemChangeSection.shows(order)) ...[
+        ItemChangeSection(order: order),
+        const SizedBox(height: 12),
+      ],
+      if (waiting) ...[
+        _paymentSection(order),
+        const SizedBox(height: 12),
+      ],
+      HubHandoverCard(
+        order: order,
+        config: _hubConfig,
+        busy: _busy,
+        onRequestPickup: () => _requestHubPickup(order),
+        onCallHub: phone.isEmpty
+            ? null
+            : () => _launch(Uri(scheme: 'tel', path: phone)),
+      ),
+      const SizedBox(height: 12),
+      _buyerCard(order),
+      const SizedBox(height: 12),
+      if (!waiting) ...[
+        _paymentSection(order),
+        const SizedBox(height: 12),
+      ],
+      if (OrderProblemSection.shows(order)) ...[
+        OrderProblemSection(order: order),
+        const SizedBox(height: 12),
+      ],
+      const _Note(
+        icon: Icons.payments_outlined,
+        color: sellerGreen,
+        text: 'Mnunuzi anakulipa wewe moja kwa moja kwa njia ya malipo '
+            'uliyoweka, kabla bidhaa hazijapelekwa kituoni.',
+      ),
+      const SizedBox(height: 4),
+      _safetyActions(order),
+    ];
+  }
+
   List<Widget> _accepted(SellerOrder order) {
+    if (order.isHub) return _acceptedHub(order);
     final (String label, Future<bool> Function(OrderProvider) action) =
         switch (order.status) {
       OrderStatus.preparingShipment => (

@@ -438,6 +438,7 @@ class _DashboardView extends StatelessWidget {
               waiting:
                   sellerOrders.where((order) => order.needsAcceptance).toList(),
               paymentsToConfirm: orders.paymentsToConfirm,
+              hubHandovers: orders.hubHandoversDue,
               needsPaymentMethod:
                   context.watch<AuthProvider>().profile?.paymentChannels.isEmpty ??
                       false,
@@ -3140,6 +3141,61 @@ class _ShippingResponsibilityBanner extends StatelessWidget {
   }
 }
 
+class _HubShippingCard extends StatelessWidget {
+  const _HubShippingCard({required this.order});
+
+  final SellerOrder order;
+
+  @override
+  Widget build(BuildContext context) {
+    final stage = order.hubStage ?? HubHandoverStage.awaitingPayment;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              order.product.title,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${order.buyer.name} - #${order.orderNumber}',
+              style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              hubHandoverTitle(stage, note: order.hubHandover?.note ?? ''),
+              style: TextStyle(
+                fontWeight: FontWeight.w800,
+                color: stage == HubHandoverStage.missing
+                    ? sellerRed
+                    : sellerBlack,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Kariakoonline inamsafirishia mnunuzi mzigo kutoka kituoni.',
+              style: TextStyle(color: Colors.grey.shade700, height: 1.35),
+            ),
+            const SizedBox(height: 12),
+            ElevatedButton.icon(
+              onPressed: () => _showOrderDetailSheet(context, order),
+              icon: const Icon(Icons.warehouse_outlined),
+              label: const Text('Fungua oda'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _ShippingCard extends StatelessWidget {
   const _ShippingCard({required this.order});
 
@@ -3147,6 +3203,9 @@ class _ShippingCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Hub orders go to the Kariakoonline hub, not to the buyer: the order
+    // sheet has the hub card instead of these steps.
+    if (order.isHub) return _HubShippingCard(order: order);
     final label = order.isDirect
         ? switch (order.status) {
             OrderStatus.escrowFunded => 'Nimefunga mzigo',

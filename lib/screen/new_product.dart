@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
+import '../model/parcel_info.dart';
 import '../model/product_item.dart';
 import '../model/product_metrics.dart';
 import '../provider/credit_provider.dart';
@@ -13,6 +14,7 @@ import '../provider/product_provider.dart';
 import '../utils/pricing.dart';
 import '../utils/utils.dart';
 import '../utils/style.dart';
+import 'parcel_info_fields.dart';
 
 class NewProductScreen extends StatefulWidget {
   static const routeName = '/new-product';
@@ -35,7 +37,13 @@ class _NewProductScreenState extends State<NewProductScreen> {
   final _wholesaleMinQtyController = TextEditingController(text: '6');
   final _stockController = TextEditingController();
   final _descriptionController = TextEditingController();
+  final _weightController = TextEditingController();
   bool _allowNegotiation = false;
+
+  /// Null until a new listing picks one (it must); an edited product without
+  /// one starts at `medium`.
+  String? _parcelSize;
+  bool _fragile = false;
   bool _availableForRetail = true;
   bool _availableForWholesale = false;
 
@@ -66,6 +74,11 @@ class _NewProductScreenState extends State<NewProductScreen> {
     _availableForRetail = product.availableForRetail;
     _availableForWholesale = product.availableForWholesale;
     _allowNegotiation = product.allowNegotiation;
+    _parcelSize = normalizeParcelSize(product.parcelSize);
+    _fragile = product.fragile;
+    if ((product.weightKg ?? 0) > 0) {
+      _weightController.text = _plainNumber(product.weightKg!);
+    }
     if (product.retailPrice > 0) {
       _retailPriceController.text = _plainNumber(product.retailPrice);
     }
@@ -119,6 +132,7 @@ class _NewProductScreenState extends State<NewProductScreen> {
     _wholesaleMinQtyController.dispose();
     _stockController.dispose();
     _descriptionController.dispose();
+    _weightController.dispose();
     super.dispose();
   }
 
@@ -280,6 +294,14 @@ class _NewProductScreenState extends State<NewProductScreen> {
               maxLines: 5,
             ),
             const SizedBox(height: 12),
+            ParcelInfoFields(
+              parcelSize: _parcelSize,
+              fragile: _fragile,
+              weightController: _weightController,
+              onSizeChanged: (size) => setState(() => _parcelSize = size),
+              onFragileChanged: (value) => setState(() => _fragile = value),
+            ),
+            const SizedBox(height: 12),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(14),
@@ -311,7 +333,7 @@ class _NewProductScreenState extends State<NewProductScreen> {
                         const SizedBox(height: 4),
                         Text(
                           _isLive
-                              ? 'Changing stock or negotiation keeps it live. Changing photos, name, price or description sends it back for review, and buyers will not see it until it is approved again.'
+                              ? 'Changing stock, negotiation or parcel size keeps it live. Changing photos, name, price or description sends it back for review, and buyers will not see it until it is approved again.'
                               : 'Every product is checked by the marketplace before it appears to buyers.',
                           style: const TextStyle(
                             color: sellerGray,
@@ -559,7 +581,15 @@ class _NewProductScreenState extends State<NewProductScreen> {
       );
       return;
     }
-    if (!_formKey.currentState!.validate()) return;
+    if (!_formKey.currentState!.validate()) {
+      // The size chips sit low on the form; say it where it is seen.
+      final sizeError = parcelSizeError(_parcelSize);
+      if (sizeError != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(sizeError)));
+      }
+      return;
+    }
     final pricingError = _validatePricing();
     if (pricingError != null) {
       ScaffoldMessenger.of(context)
@@ -588,6 +618,9 @@ class _NewProductScreenState extends State<NewProductScreen> {
           original.id,
           stock: product.stock,
           allowNegotiation: product.allowNegotiation,
+          parcelSize: product.parcelSize,
+          fragile: product.fragile,
+          weightKg: product.weightKg,
         );
         message = 'Saved. Your listing is still live.';
       } else {
@@ -633,6 +666,8 @@ class _NewProductScreenState extends State<NewProductScreen> {
         (!after.availableForWholesale ||
             (before.wholesalePrice == after.wholesalePrice &&
                 before.wholesaleMinQty == after.wholesaleMinQty)) &&
+        // Stock, negotiation and parcel info (size, fragile, weight) may
+        // change on a live listing; the rules allow them in place.
         sameList(before.media, after.media);
   }
 
@@ -676,6 +711,7 @@ class _NewProductScreenState extends State<NewProductScreen> {
     final marketWholesale = _availableForWholesale
         ? marketPriceFor(wholesalePrice, feePercent).toDouble()
         : 0.0;
+    final weightKg = parseParcelWeight(_weightController.text);
     final original = _editing;
     if (original != null) {
       return original.copyWith(
@@ -695,6 +731,10 @@ class _NewProductScreenState extends State<NewProductScreen> {
         stock: int.tryParse(_stockController.text) ?? 0,
         media: _orderedImages(),
         allowNegotiation: _allowNegotiation,
+        parcelSize: normalizeParcelSize(_parcelSize),
+        fragile: _fragile,
+        weightKg: weightKg,
+        clearWeightKg: weightKg == null,
         // A content edit always goes back to the marketplace.
         status: ProductStatus.pending,
         reviewNote: '',
@@ -719,6 +759,9 @@ class _NewProductScreenState extends State<NewProductScreen> {
       stock: int.tryParse(_stockController.text) ?? 0,
       media: _orderedImages(),
       allowNegotiation: _allowNegotiation,
+      parcelSize: normalizeParcelSize(_parcelSize),
+      fragile: _fragile,
+      weightKg: weightKg,
       status: ProductStatus.pending,
       metrics: const ProductMetrics(),
       createdAt: DateTime.now(),

@@ -16,6 +16,7 @@ class DirectDashboardCard extends StatelessWidget {
     this.oweLimit = 0,
     required this.waiting,
     this.paymentsToConfirm = const [],
+    this.hubHandovers = const [],
     this.needsPaymentMethod = false,
     this.onAddPaymentMethod,
     required this.onTopUp,
@@ -34,6 +35,10 @@ class DirectDashboardCard extends StatelessWidget {
 
   /// Direct orders whose buyer sent proof of payment, one row per order.
   final List<SellerOrder> paymentsToConfirm;
+
+  /// Hub orders whose items the store still has to take to the Kariakoonline
+  /// hub, one row per order.
+  final List<SellerOrder> hubHandovers;
 
   /// The store has no payment method, so buyers have nothing to pay to.
   final bool needsPaymentMethod;
@@ -152,6 +157,23 @@ class DirectDashboardCard extends StatelessWidget {
                 : 'Wanunuzi ${paymentsToConfirm.length} wamelipa',
             subtitle: 'Angalia kama pesa imeingia, kisha thibitisha.',
             onTap: () => onOpenOrder(paymentsToConfirm.first),
+          ),
+        ],
+        if (hubHandovers.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          _Banner(
+            icon: Icons.warehouse_outlined,
+            color: hubHandovers
+                    .any((order) => order.hubStage == HubHandoverStage.missing)
+                ? sellerRed
+                : Colors.orange.shade800,
+            background: Colors.orange.shade50,
+            title: hubHandovers.length == 1
+                ? 'Peleka kituoni: oda #${hubHandovers.first.orderNumber}'
+                : 'Peleka kituoni: oda ${hubHandovers.length}',
+            subtitle: 'Mnunuzi amekulipa. Peleka bidhaa kwenye Kituo cha '
+                'Kariakoonline au omba mkusanyaji.',
+            onTap: () => onOpenOrder(hubHandovers.first),
           ),
         ],
         if (pending.isNotEmpty) ...[
