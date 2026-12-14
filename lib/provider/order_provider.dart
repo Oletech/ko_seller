@@ -72,7 +72,9 @@ class OrderProvider extends ChangeNotifier {
     );
 
     return days.map((day) {
+      // Cancelled orders are not sales.
       final dayOrders = _orders.where((order) {
+        if (order.status == OrderStatus.cancelled) return false;
         final created = DateTime(
           order.createdAt.year,
           order.createdAt.month,

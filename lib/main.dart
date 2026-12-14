@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'firebase_options.dart';
 import 'provider/auth_provider.dart';
 import 'provider/credit_provider.dart';
+import 'provider/chat_inbox_provider.dart';
 import 'provider/notification_provider.dart';
 import 'provider/order_provider.dart';
 import 'provider/product_provider.dart';
@@ -130,6 +131,14 @@ class KariakooSellerApp extends StatelessWidget {
           update: (_, auth, previous) {
             final provider =
                 previous ?? CreditProvider(service: sellerCreditService);
+            provider.bindSeller(auth.isAuthenticated ? auth.profile : null);
+            return provider;
+          },
+        ),
+        ChangeNotifierProxyProvider<AuthProvider, ChatInboxProvider>(
+          create: (_) => ChatInboxProvider(),
+          update: (_, auth, previous) {
+            final provider = previous ?? ChatInboxProvider();
             provider.bindSeller(auth.isAuthenticated ? auth.profile : null);
             return provider;
           },

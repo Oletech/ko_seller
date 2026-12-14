@@ -4,6 +4,29 @@ import '../services/seller_review_service.dart';
 import '../utils/style.dart';
 import '../utils/utils.dart';
 
+final Map<String, Future<StoreReviewSummary>> _summaryCache = {};
+
+/// The store's review summary for [sellerIds], read once per set of ids and
+/// shared by the account header's rating and the reviews tile. [refresh]
+/// reads again.
+Future<StoreReviewSummary> loadStoreReviewSummary(
+  List<String> sellerIds, {
+  bool refresh = false,
+}) {
+  if (sellerIds.isEmpty) return Future.value(StoreReviewSummary.empty);
+  final key = ([...sellerIds]..sort()).join('|');
+  if (refresh) _summaryCache.remove(key);
+  return _summaryCache.putIfAbsent(key, () {
+    final future = SellerReviewService().fetchSummary(sellerIds);
+    // A failed read is not kept, so "Jaribu tena" and the next visit retry.
+    future.catchError((Object _) {
+      _summaryCache.remove(key);
+      return StoreReviewSummary.empty;
+    });
+    return future;
+  });
+}
+
 /// "Maoni ya wanunuzi" on the account tab: loads the store's reviews once
 /// for [sellerIds], and again when they change.
 class StoreReviewsSection extends StatefulWidget {
@@ -24,7 +47,6 @@ class StoreReviewsSection extends StatefulWidget {
 
 class _StoreReviewsSectionState extends State<StoreReviewsSection> {
   Future<StoreReviewSummary>? _future;
-  SellerReviewService? _service;
 
   @override
   void initState() {
@@ -40,13 +62,13 @@ class _StoreReviewsSectionState extends State<StoreReviewsSection> {
     }
   }
 
-  Future<StoreReviewSummary> _fetch() {
+  Future<StoreReviewSummary> _fetch({bool refresh = false}) {
     if (widget.sellerIds.isEmpty) {
       return Future.value(StoreReviewSummary.empty);
     }
-    final load = widget.load ??
-        (ids) => (_service ??= SellerReviewService()).fetchSummary(ids);
-    return load(widget.sellerIds);
+    final load = widget.load;
+    if (load != null) return load(widget.sellerIds);
+    return loadStoreReviewSummary(widget.sellerIds, refresh: refresh);
   }
 
   @override
@@ -65,7 +87,8 @@ class _StoreReviewsSectionState extends State<StoreReviewsSection> {
                   ),
                 ),
                 TextButton(
-                  onPressed: () => setState(() => _future = _fetch()),
+                  onPressed: () =>
+                      setState(() => _future = _fetch(refresh: true)),
                   child: const Text('Jaribu tena'),
                 ),
               ],
@@ -86,21 +109,168 @@ class _StoreReviewsSectionState extends State<StoreReviewsSection> {
             ),
           );
         }
-        return StoreReviewsCard(summary: snapshot.data!);
+        return StoreReviewsTile(summary: snapshot.data!);
       },
     );
   }
 }
 
-/// The average, the count and the latest comments.
-class StoreReviewsCard extends StatelessWidget {
-  const StoreReviewsCard({super.key, required this.summary});
+/// One tile: the average, stars and count, plus the newest comment as a
+/// preview. Tapping opens every review on [StoreReviewsScreen].
+class StoreReviewsTile extends StatelessWidget {
+  const StoreReviewsTile({super.key, required this.summary});
 
   final StoreReviewSummary summary;
 
   @override
   Widget build(BuildContext context) {
+    final hasReviews = summary.count > 0;
+    final preview = summary.latest
+        .where((review) => review.comment.isNotEmpty)
+        .cast<StoreReview?>()
+        .firstWhere((_) => true, orElse: () => null);
     return _Frame(
+      padding: EdgeInsets.zero,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: hasReviews
+              ? () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => StoreReviewsScreen(summary: summary),
+                    ),
+                  )
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+            child: Row(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF4DE),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: hasReviews
+                      ? Text(
+                          summary.average!.toStringAsFixed(1),
+                          style: const TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                            color: sellerBlack,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.star_outline_rounded,
+                          color: Color(0xffE9A62B),
+                          size: 26,
+                        ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (hasReviews) ...[
+                        Wrap(
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 6,
+                          runSpacing: 2,
+                          children: [
+                            _Stars(
+                              rating: summary.average!.round(),
+                              size: 16,
+                            ),
+                            Text(
+                              'tathmini ${summary.count}',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: sellerBlack,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          preview == null
+                              ? 'Bonyeza kuona tathmini zote'
+                              : '“${preview.comment}”',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: sellerGray,
+                          ),
+                        ),
+                      ] else
+                        const Text(
+                          'Bado hakuna tathmini. Mnunuzi anaweza kutathmini '
+                          'oda ikishamfikia.',
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.35,
+                            color: sellerGray,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (hasReviews)
+                  const Icon(Icons.chevron_right, color: sellerGray),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Every review of the store, newest first, under the average and a
+/// count of each star rating.
+class StoreReviewsScreen extends StatelessWidget {
+  const StoreReviewsScreen({super.key, required this.summary});
+
+  final StoreReviewSummary summary;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Maoni ya wanunuzi')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(0, 12, 0, 24),
+        children: [
+          StoreReviewsCard(summary: summary, showTitle: false),
+        ],
+      ),
+    );
+  }
+}
+
+/// The average, the count, a bar per star rating and the comments.
+class StoreReviewsCard extends StatelessWidget {
+  const StoreReviewsCard({
+    super.key,
+    required this.summary,
+    this.showTitle = true,
+  });
+
+  final StoreReviewSummary summary;
+  final bool showTitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final perStar = List<int>.filled(6, 0);
+    for (final review in summary.latest) {
+      if (review.rating > 0) perStar[review.rating]++;
+    }
+    final rated = perStar.fold<int>(0, (a, b) => a + b);
+    return _Frame(
+      showTitle: showTitle,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -133,6 +303,56 @@ class StoreReviewsCard extends StatelessWidget {
                 ),
               ],
             ),
+            if (rated > 0) ...[
+              const SizedBox(height: 10),
+              for (var star = 5; star >= 1; star--)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        child: Text(
+                          '$star',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: sellerGray,
+                          ),
+                        ),
+                      ),
+                      const Icon(
+                        Icons.star_rounded,
+                        size: 12,
+                        color: Color(0xffE9A62B),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: perStar[star] / rated,
+                            minHeight: 6,
+                            backgroundColor: Colors.grey.shade300,
+                            color: const Color(0xffE9A62B),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 24,
+                        child: Text(
+                          '${perStar[star]}',
+                          textAlign: TextAlign.end,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: sellerGray,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
             for (final review in summary.latest) ...[
               Divider(height: 20, color: Colors.grey.shade200),
               _ReviewTile(review: review),
@@ -217,9 +437,15 @@ class _Stars extends StatelessWidget {
 }
 
 class _Frame extends StatelessWidget {
-  const _Frame({required this.child});
+  const _Frame({
+    required this.child,
+    this.showTitle = true,
+    this.padding = const EdgeInsets.all(14),
+  });
 
   final Widget child;
+  final bool showTitle;
+  final EdgeInsetsGeometry padding;
 
   @override
   Widget build(BuildContext context) {
@@ -228,18 +454,20 @@ class _Frame extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Maoni ya wanunuzi',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: Colors.grey.shade700,
+          if (showTitle) ...[
+            Text(
+              'Maoni ya wanunuzi',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: Colors.grey.shade700,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
+            const SizedBox(height: 8),
+          ],
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.all(14),
+            padding: padding,
             decoration: BoxDecoration(
               color: const Color(0xFFF6F7F7),
               borderRadius: BorderRadius.circular(16),

@@ -128,6 +128,7 @@ class SellerReviewService {
           if (doc.exists) doc.data() ?? const {},
       ],
       reviews: [for (final doc in reviewDocs) doc.data()],
+      latestCount: reviewDocs.length,
     );
   }
 }

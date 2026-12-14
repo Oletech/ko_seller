@@ -556,10 +556,27 @@ void main() {
       ));
       await tester.pump();
       expect(tester.takeException(), isNull);
+      // One tile on the account tab: average, count, newest comment.
       expect(find.text('4.5'), findsOneWidget);
       expect(find.text('tathmini 2'), findsOneWidget);
+      expect(find.text('“Mzigo mzuri, umefika haraka”'), findsOneWidget);
+      expect(find.text('Asha M.'), findsNothing);
+
+      // Tapping opens every review.
+      await tester.tap(find.text('tathmini 2'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(StoreReviewsScreen), findsOneWidget);
       expect(find.text('Asha M.'), findsOneWidget);
       expect(find.text('Mzigo mzuri, umefika haraka'), findsOneWidget);
+    });
+
+    testWidgets('tile with no reviews is a short note', (tester) async {
+      await tester.pumpWidget(_host(
+        const StoreReviewsTile(summary: StoreReviewSummary.empty),
+      ));
+      expect(find.textContaining('Bado hakuna tathmini'), findsOneWidget);
+      expect(find.byIcon(Icons.chevron_right), findsNothing);
     });
 
     testWidgets('no reviews yet', (tester) async {

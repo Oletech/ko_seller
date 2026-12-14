@@ -27,11 +27,15 @@ class SellerOrderChatScreen extends StatefulWidget {
     super.key,
     required this.order,
     required this.seller,
+    this.conversationId = '',
     OrderChatService? service,
   }) : _service = service;
 
   final SellerOrder order;
   final SellerProfile seller;
+
+  /// The existing chat to open. Empty: the id is built from the order.
+  final String conversationId;
   final OrderChatService? _service;
 
   @override
@@ -50,7 +54,9 @@ class _SellerOrderChatScreenState extends State<SellerOrderChatScreen> {
   late final OrderChatService _service =
       widget._service ?? OrderChatService();
 
-  String get _conversationId => _service.buildConversationId(
+  String get _conversationId => widget.conversationId.trim().isNotEmpty
+      ? widget.conversationId.trim()
+      : _service.buildConversationId(
         orderDocumentId: widget.order.orderDocumentId,
         sellerId: widget.order.product.sellerId.trim().isNotEmpty
             ? widget.order.product.sellerId.trim()
@@ -96,6 +102,7 @@ class _SellerOrderChatScreenState extends State<SellerOrderChatScreen> {
         order: widget.order,
         seller: widget.seller,
         text: text,
+        conversationId: _conversationId,
       );
       _controller.clear();
     } catch (error) {
@@ -199,6 +206,7 @@ class _SellerOrderChatScreenState extends State<SellerOrderChatScreen> {
         seller: widget.seller,
         bytes: bytes,
         caption: caption,
+        conversationId: _conversationId,
       );
     } catch (error) {
       _showError(error, 'The photo was not sent. Try again.');

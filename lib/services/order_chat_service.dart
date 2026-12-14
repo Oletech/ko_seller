@@ -8,6 +8,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../model/chat_message.dart';
 import '../model/order_chat_summary.dart';
 import '../model/order_item.dart';
+import '../model/seller_conversation.dart';
 import '../model/seller_profile.dart';
 
 /// Order chat shared with the buyer app. Conversation ids are derived the same
@@ -82,6 +83,27 @@ class OrderChatService {
   /// Clears the store's unread counter. Only touches that field, and only
   /// when the conversation already exists (creating it needs the full
   /// participant list, which ensureConversation writes).
+  /// Every buyer chat this seller is part of, newest first. The rules let
+  /// a participant list the chats whose `participantIds` hold their uid.
+  Stream<List<SellerConversation>> watchSellerConversations() {
+    final uid = _auth.currentUser?.uid ?? '';
+    if (uid.isEmpty) return Stream.value(const []);
+    // No orderBy: it would need a composite index; a store's chats are few,
+    // so they are sorted here.
+    return _firestore
+        .collection('conversations')
+        .where('participantIds', arrayContains: uid)
+        .limit(300)
+        .snapshots()
+        .map((snapshot) {
+      final list = snapshot.docs
+          .map((doc) => SellerConversation.fromMap(doc.id, doc.data()))
+          .toList()
+        ..sort(SellerConversation.byRecent);
+      return list;
+    });
+  }
+
   Future<void> markReadBySeller(String conversationId) async {
     try {
       await conversationRef(conversationId).update({'sellerUnreadCount': 0});
@@ -97,15 +119,19 @@ class OrderChatService {
     required SellerProfile seller,
     required Uint8List bytes,
     String caption = '',
+    String conversationId = '',
   }) async {
     if (bytes.isEmpty) return;
     if (bytes.length > maxImageBytes) {
       throw StateError('The photo is too large. Choose a smaller photo.');
     }
-    final conversationId =
-        await ensureConversation(order: order, seller: seller);
+    final threadId = await ensureConversation(
+      order: order,
+      seller: seller,
+      conversationId: conversationId,
+    );
     await _functions.httpsCallable('sendChatImage').call<dynamic>({
-      'conversationId': conversationId,
+      'conversationId': threadId,
       'image': base64Encode(bytes),
       'caption': caption.trim(),
     });
@@ -123,24 +149,39 @@ class OrderChatService {
     return 'Seller';
   }
 
+  /// [conversationId]: the chat the buyer already opened, when known. The
+  /// buyer app builds the id from the order's seller id, which can differ
+  /// from the id on the seller's product; using the real chat keeps both
+  /// sides in one thread.
   Future<String> ensureConversation({
     required SellerOrder order,
     required SellerProfile seller,
+    String conversationId = '',
   }) async {
     final uid = _auth.currentUser?.uid ?? '';
     if (uid.isEmpty) {
       throw StateError('Sign in again before messaging the buyer.');
     }
 
+    final known = conversationId.trim();
+    if (known.isNotEmpty) {
+      await conversationRef(known).set({
+        'sellerName': _sellerDisplayName(seller),
+        'sellerImage': seller.avatarUrl.trim(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      return known;
+    }
+
     final sellerId = _sellerIdFor(order, seller);
     final buyerId = order.buyer.userId.trim();
-    final conversationId = buildConversationId(
+    final builtId = buildConversationId(
       orderDocumentId: order.orderDocumentId.trim(),
       sellerId: sellerId,
       buyerId: buyerId,
     );
 
-    final docRef = conversationRef(conversationId);
+    final docRef = conversationRef(builtId);
     final existing = await docRef.get();
 
     if (existing.exists) {
@@ -152,7 +193,7 @@ class OrderChatService {
         'sellerFirestoreDocId': seller.firestoreDocId.trim(),
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
-      return conversationId;
+      return builtId;
     }
 
     final sellerParticipantIds = <String>{
@@ -162,7 +203,7 @@ class OrderChatService {
     }.where((value) => value.isNotEmpty).toList(growable: false);
 
     await docRef.set({
-      'id': conversationId,
+      'id': builtId,
       'orderDocumentId': order.orderDocumentId.trim(),
       'orderNumber': order.orderNumber.trim(),
       'productId': order.product.productId.trim(),
@@ -186,13 +227,14 @@ class OrderChatService {
       'createdAt': FieldValue.serverTimestamp(),
     });
 
-    return conversationId;
+    return builtId;
   }
 
   Future<void> sendSellerMessage({
     required SellerOrder order,
     required SellerProfile seller,
     required String text,
+    String conversationId = '',
   }) async {
     final normalizedText = text.trim();
     if (normalizedText.isEmpty) {
@@ -204,9 +246,12 @@ class OrderChatService {
       throw StateError('Sign in again before messaging the buyer.');
     }
 
-    final conversationId =
-        await ensureConversation(order: order, seller: seller);
-    await conversationRef(conversationId).collection('messages').add({
+    final threadId = await ensureConversation(
+      order: order,
+      seller: seller,
+      conversationId: conversationId,
+    );
+    await conversationRef(threadId).collection('messages').add({
       'senderId': uid,
       'senderSellerId': _sellerIdFor(order, seller),
       'senderRole': 'seller',

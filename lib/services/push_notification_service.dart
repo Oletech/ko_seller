@@ -183,6 +183,8 @@ class PushNotificationService {
       orderDocumentId: '${data['orderDocumentId'] ?? ''}',
       targetTab: resolveNotificationTargetTab(data),
       action: '${data['action'] ?? data['event'] ?? ''}',
+      conversationId: '${data['conversationId'] ?? ''}',
+      orderNumber: '${data['orderNumber'] ?? ''}',
     );
   }
 }
@@ -205,6 +207,8 @@ int? resolveNotificationTargetTab(Map<String, dynamic> data) {
     // "Accept this order before it is cancelled": the order is on the
     // Orders tab, and home.dart opens its sheet.
     case 'accept_reminder':
+    // A buyer's message: home.dart opens the chat itself.
+    case 'new_message':
       return 1;
     case 'order_reviewed':
       return 3;

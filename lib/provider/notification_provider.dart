@@ -28,29 +28,18 @@ class NotificationProvider extends ChangeNotifier {
     final stored = _storage.readNotifications();
     _notifications
       ..clear()
-      ..addAll(stored);
-    if (_notifications.isEmpty) {
-      _notifications.addAll(_seed());
-      _persist();
-    }
+      // Earlier versions added sample entries on first start; they were
+      // never real events, so they are dropped.
+      ..addAll(stored.where((n) => !_isSample(n)));
+    if (_notifications.length != stored.length) _persist();
     notifyListeners();
   }
 
-  List<AppNotification> _seed() {
-    return [
-      AppNotification.systemMessage(
-        'Karibu Kariakoo Online!',
-        'Set up your store profile and publish your first product.',
-      ),
-      AppNotification(
-        id: 'order-intro',
-        type: NotificationType.order,
-        title: 'New order ready for confirmation',
-        message: 'Alice funded escrow for the Grocery Combo order.',
-        createdAt: DateTime.now().subtract(const Duration(hours: 2)),
-      ),
-    ];
-  }
+  static bool _isSample(AppNotification n) =>
+      n.id == 'order-intro' ||
+      (n.type == NotificationType.system &&
+          n.title == 'Karibu Kariakoo Online!' &&
+          n.orderId.isEmpty);
 
   Future<void> push(AppNotification notification) async {
     if (_notifications.any((element) => element.id == notification.id)) {

@@ -34,7 +34,12 @@ import 'listings.dart';
 import 'login.dart';
 import 'new_product.dart';
 import 'order_chat_screen.dart';
+import '../services/seller_review_service.dart';
 import 'store_reviews.dart';
+import 'messages_screen.dart';
+import 'notifications_screen.dart';
+import '../provider/chat_inbox_provider.dart';
+import '../model/seller_conversation.dart';
 
 class HomeScreen extends StatefulWidget {
   static const routeName = '/home';
@@ -113,6 +118,34 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _selectedIndex = targetTab;
       });
+    }
+
+    // A buyer's message opens the chat itself; with the order not loaded,
+    // the Messages list.
+    if (consumed.isChat) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final inbox = context.read<ChatInboxProvider>();
+        SellerConversation? chat;
+        for (final c in inbox.conversations) {
+          if (c.id == consumed.conversationId) chat = c;
+        }
+        final orderDocumentId = order?.orderDocumentId ??
+            chat?.orderDocumentId ??
+            consumed.orderDocumentId;
+        if (chat != null || order != null) {
+          openSellerChatForOrder(
+            context,
+            orderDocumentId,
+            conversation: chat,
+          );
+        } else {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const SellerMessagesScreen()),
+          );
+        }
+      });
+      return;
     }
 
     // A review is read on the Account tab, not on the order.
@@ -399,8 +432,15 @@ class _DashboardView extends StatelessWidget {
         children: [
           _DashboardHeader(
             unreadNotifications: notifications.unreadCount,
-            onNotificationsTap: () =>
-                context.read<NotificationProvider>().markAllAsRead(),
+            unreadMessages: context.watch<ChatInboxProvider>().unreadTotal,
+            onNotificationsTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => const SellerNotificationsScreen(),
+              ),
+            ),
+            onMessagesTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SellerMessagesScreen()),
+            ),
           ),
           if (context.watch<AuthProvider>().profileError != null) ...[
             const SizedBox(height: 16),
@@ -454,7 +494,7 @@ class _DashboardView extends StatelessWidget {
               awaitingReleaseCount: awaitingReleaseCount,
             ),
           const SizedBox(height: 16),
-          _SalesChartCard(records: salesRecords),
+          SalesChartCard(records: salesRecords),
           const SizedBox(height: 16),
           _ActionList(
             onAddProduct: () => Navigator.of(context).push(
@@ -471,7 +511,7 @@ class _DashboardView extends StatelessWidget {
             onCommunicationsTap: () => _showCommunicationsSheet(context),
           ),
           const SizedBox(height: 16),
-          _ProductHighlightGrid(products: products.products),
+          ProductHighlightGrid(products: products.products),
         ],
       ),
     );
@@ -534,11 +574,15 @@ class _ProfileErrorBanner extends StatelessWidget {
 class _DashboardHeader extends StatelessWidget {
   const _DashboardHeader({
     required this.unreadNotifications,
+    required this.unreadMessages,
     required this.onNotificationsTap,
+    required this.onMessagesTap,
   });
 
   final int unreadNotifications;
+  final int unreadMessages;
   final VoidCallback onNotificationsTap;
+  final VoidCallback onMessagesTap;
 
   @override
   Widget build(BuildContext context) {
@@ -582,28 +626,73 @@ class _DashboardHeader extends StatelessWidget {
             ],
           ),
         ),
-        IconButton(
+        HeaderIconBadge(
+          icon: Icons.chat_bubble_outline_rounded,
+          count: unreadMessages,
+          tooltip: 'Messages',
+          onPressed: onMessagesTap,
+        ),
+        HeaderIconBadge(
+          icon: Icons.notifications_none_rounded,
+          count: unreadNotifications,
+          tooltip: 'Notifications',
           onPressed: onNotificationsTap,
-          icon: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              const Icon(Icons.notifications_none_rounded),
-              if (unreadNotifications > 0)
-                Positioned(
-                  right: 2,
-                  top: 5,
-                  child: Container(
-                    padding: const EdgeInsets.all(3),
-                    decoration: const BoxDecoration(
-                      color: sellerRed,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ),
-            ],
-          ),
         ),
       ],
+    );
+  }
+}
+
+/// An app-bar icon with a count of unread items on it.
+class HeaderIconBadge extends StatelessWidget {
+  const HeaderIconBadge({
+    super.key,
+    required this.icon,
+    required this.count,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final int count;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: count > 0 ? '$tooltip, $count unread' : tooltip,
+      onPressed: onPressed,
+      icon: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Icon(icon, size: 26),
+          if (count > 0)
+            Positioned(
+              right: -6,
+              top: -4,
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                decoration: BoxDecoration(
+                  color: sellerRed,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: Colors.white, width: 1.5),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  count > 99 ? '99+' : '$count',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    height: 1.2,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -751,129 +840,275 @@ class _FlowMetricChip extends StatelessWidget {
   }
 }
 
-class _SalesChartCard extends StatelessWidget {
-  const _SalesChartCard({required this.records});
+/// The last 7 days of sales, today on the right. Tap a bar to see that
+/// day's sales and orders. Cancelled orders are not counted.
+class SalesChartCard extends StatefulWidget {
+  const SalesChartCard({super.key, required this.records});
 
   final List<SalesRecord> records;
 
   @override
+  State<SalesChartCard> createState() => SalesChartCardState();
+}
+
+class SalesChartCardState extends State<SalesChartCard> {
+  // Today (the last bar) is shown until the seller taps another day.
+  int? _selected;
+
+  static const double _barAreaHeight = 112;
+  static const double _valueLabelHeight = 16;
+
+  @override
   Widget build(BuildContext context) {
+    final records = widget.records;
+    if (records.isEmpty) return const SizedBox.shrink();
+    final selected = (_selected ?? records.length - 1).clamp(0, records.length - 1);
     final maxRevenue = records.fold<double>(
       0,
       (max, record) => record.revenue > max ? record.revenue : max,
     );
-    final totalRevenue = records.fold<double>(
-      0,
-      (sum, record) => sum + record.revenue,
-    );
-    final totalOrders = records.fold<int>(
-      0,
-      (sum, record) => sum + record.orders,
-    );
+    final totalRevenue =
+        records.fold<double>(0, (sum, record) => sum + record.revenue);
+    final totalOrders = records.fold<int>(0, (sum, record) => sum + record.orders);
+    final average = totalOrders == 0 ? 0.0 : totalRevenue / totalOrders;
+    final day = records[selected];
+    final isToday = selected == records.length - 1;
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.black.withValues(alpha: 0.05)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Text(
-                'Sales chart',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: sellerGreen.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.bar_chart_rounded, color: sellerGreen, size: 20),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Sales, last 7 days',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                 ),
               ),
-              Spacer(),
-              Icon(Icons.trending_up, color: sellerGreen),
             ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            '${formatCurrency(totalRevenue)} in $totalOrders orders this week',
-            style: TextStyle(
-              fontSize: 12,
-              color: Colors.grey.shade600,
-            ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(child: _ChartStat(label: 'Total sales', value: formatCurrency(totalRevenue))),
+              Expanded(child: _ChartStat(label: 'Orders', value: '$totalOrders')),
+              Expanded(
+                child: _ChartStat(
+                  label: 'Average order',
+                  value: totalOrders == 0 ? '-' : formatCurrency(average),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           if (totalRevenue == 0)
             Container(
-              height: 120,
+              constraints: const BoxConstraints(minHeight: _barAreaHeight + _valueLabelHeight + 28),
+              width: double.infinity,
               alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
               decoration: BoxDecoration(
                 color: Colors.grey.shade50,
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(12),
               ),
-              child: Text(
-                'No recorded sales for the last 7 days.',
-                style: TextStyle(color: Colors.grey.shade600),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.insights_outlined, color: Colors.grey.shade400, size: 30),
+                  const SizedBox(height: 8),
+                  Text(
+                    'No sales in the last 7 days yet.\nAccepted orders will show here.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey.shade600, fontSize: 13, height: 1.35),
+                  ),
+                ],
               ),
             )
-          else
-            SizedBox(
-              height: 120,
+          else ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: sellerGreen.withValues(alpha: 0.06),
+                borderRadius: BorderRadius.circular(10),
+              ),
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: records
-                    .map(
-                      (record) => Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            Text(
-                              record.revenue > 0
-                                  ? formatCompact(record.revenue)
-                                  : '-',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: Colors.grey.shade600,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Container(
-                              margin: const EdgeInsets.symmetric(horizontal: 4),
-                              height: maxRevenue == 0
-                                  ? 0
-                                  : (record.revenue / maxRevenue).clamp(0, 1) *
-                                      110,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(12),
-                                gradient: const LinearGradient(
-                                  colors: [
-                                    Color(0xfffcd98d),
-                                    Color(0xffffb347),
-                                  ],
-                                  begin: Alignment.bottomCenter,
-                                  end: Alignment.topCenter,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                children: [
+                  Text(
+                    isToday ? 'Today' : day.label,
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                  const Spacer(),
+                  Flexible(
+                    child: Text(
+                      '${formatCurrency(day.revenue)} · ${day.orders} '
+                      '${day.orders == 1 ? 'order' : 'orders'}',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: sellerGreen,
+                        fontWeight: FontWeight.w600,
                       ),
-                    )
-                    .toList(),
+                    ),
+                  ),
+                ],
               ),
             ),
-          const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: records
-                .map(
-                  (record) => Text(
-                    record.label,
-                    style: const TextStyle(fontSize: 12),
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                for (var i = 0; i < records.length; i++)
+                  Expanded(
+                    child: _SalesBar(
+                      record: records[i],
+                      fraction: maxRevenue == 0 ? 0 : (records[i].revenue / maxRevenue).clamp(0, 1).toDouble(),
+                      barAreaHeight: _barAreaHeight,
+                      valueLabelHeight: _valueLabelHeight,
+                      selected: i == selected,
+                      isToday: i == records.length - 1,
+                      onTap: () => setState(() => _selected = i),
+                    ),
                   ),
-                )
-                .toList(),
-          ),
+              ],
+            ),
+          ],
         ],
+      ),
+    );
+  }
+}
+
+class _ChartStat extends StatelessWidget {
+  const _ChartStat({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+        const SizedBox(height: 2),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// One day: its value above, the bar, and the day name below. Every part
+/// has a fixed height, so the tallest bar always fits.
+class _SalesBar extends StatelessWidget {
+  const _SalesBar({
+    required this.record,
+    required this.fraction,
+    required this.barAreaHeight,
+    required this.valueLabelHeight,
+    required this.selected,
+    required this.isToday,
+    required this.onTap,
+  });
+
+  final SalesRecord record;
+  final double fraction;
+  final double barAreaHeight;
+  final double valueLabelHeight;
+  final bool selected;
+  final bool isToday;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasSales = record.revenue > 0;
+    // A day with no sales still shows a thin stub so the week reads as a row.
+    final barHeight = hasSales ? (fraction * barAreaHeight).clamp(6.0, barAreaHeight) : 3.0;
+    final color = selected ? sellerGreen : sellerGreen.withValues(alpha: hasSales ? 0.35 : 0.15);
+    return Semantics(
+      button: true,
+      label: '${record.label}: ${formatCurrency(record.revenue)}, ${record.orders} orders',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                height: valueLabelHeight,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    hasSales ? formatCompact(record.revenue) : '',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? sellerGreen : Colors.grey.shade600,
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(
+                height: barAreaHeight,
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    curve: Curves.easeOut,
+                    height: barHeight,
+                    constraints: const BoxConstraints(maxWidth: 28),
+                    decoration: BoxDecoration(
+                      color: color,
+                      borderRadius: const BorderRadius.vertical(top: Radius.circular(6), bottom: Radius.circular(2)),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 16,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    isToday ? 'Today' : record.label,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? sellerBlack : Colors.grey.shade600,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1615,6 +1850,7 @@ class _NotificationInboxCard extends StatelessWidget {
     final color = switch (notification.type) {
       NotificationType.payment => sellerGreen,
       NotificationType.order => sellerRed,
+      NotificationType.message => const Color(0xFF1F6FB5),
       NotificationType.review => Colors.indigo,
       NotificationType.report => Colors.orange,
       NotificationType.system => Colors.blueGrey,
@@ -2019,8 +2255,8 @@ class _ActionTile extends StatelessWidget {
   }
 }
 
-class _ProductHighlightGrid extends StatelessWidget {
-  const _ProductHighlightGrid({required this.products});
+class ProductHighlightGrid extends StatelessWidget {
+  const ProductHighlightGrid({super.key, required this.products});
 
   final List<ProductItem> products;
 
@@ -2038,7 +2274,7 @@ class _ProductHighlightGrid extends StatelessWidget {
         ),
         const SizedBox(height: 12),
         SizedBox(
-          height: 220,
+          height: 236,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             itemCount: products.length,
@@ -2051,9 +2287,11 @@ class _ProductHighlightGrid extends StatelessWidget {
                 onTap: () => showProductPreview(context, product),
                 child: Container(
                   width: 160,
+                  clipBehavior: Clip.antiAlias,
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: Colors.grey.shade200),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2065,7 +2303,7 @@ class _ProductHighlightGrid extends StatelessWidget {
                                 top: Radius.circular(20)),
                             child: ListingImage(
                               source: cover,
-                              height: 130,
+                              height: 120,
                               width: 160,
                             ),
                           ),
@@ -2079,7 +2317,7 @@ class _ProductHighlightGrid extends StatelessWidget {
                               ),
                               decoration: BoxDecoration(
                                 color: _productStatusColor(product.status)
-                                    .withOpacity(0.9),
+                                    .withValues(alpha: 0.9),
                                 borderRadius: BorderRadius.circular(14),
                               ),
                               child: Text(
@@ -2094,33 +2332,10 @@ class _ProductHighlightGrid extends StatelessWidget {
                           ),
                         ],
                       ),
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              product.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              _productPriceHeadline(product),
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: sellerGreen,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              _productModeSummary(product),
-                              style: TextStyle(
-                                color: Colors.grey.shade600,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                          child: _SnapshotDetails(product: product),
                         ),
                       ),
                     ],
@@ -2131,6 +2346,91 @@ class _ProductHighlightGrid extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Title, then one price line per mode (Rejareja / Jumla with its minimum),
+/// each on a single line so long prices never push the card taller.
+class _SnapshotDetails extends StatelessWidget {
+  const _SnapshotDetails({required this.product});
+
+  final ProductItem product;
+
+  @override
+  Widget build(BuildContext context) {
+    final retail = product.availableForRetail && product.retailPrice > 0;
+    final wholesale =
+        product.availableForWholesale && product.wholesalePrice > 0;
+    final lines = <Widget>[
+      if (retail)
+        _SnapshotPrice(
+          label: 'Retail',
+          price: formatCurrency(product.retailPrice),
+        ),
+      if (wholesale)
+        _SnapshotPrice(
+          label: 'Wholesale',
+          price: formatCurrency(product.wholesalePrice),
+          note: 'Min ${product.wholesaleMinQty}',
+        ),
+      if (!retail && !wholesale)
+        _SnapshotPrice(
+          label: product.availableForWholesale ? 'Wholesale' : 'Retail',
+          price: formatCurrency(product.displayPrice),
+        ),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          product.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+        ),
+        const Spacer(),
+        for (final line in lines.take(2)) line,
+      ],
+    );
+  }
+}
+
+class _SnapshotPrice extends StatelessWidget {
+  const _SnapshotPrice({required this.label, required this.price, this.note});
+
+  final String label;
+  final String price;
+  final String? note;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                note == null ? price : '$price · $note',
+                maxLines: 1,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: sellerGreen,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -2159,26 +2459,6 @@ String _productStatusLabel(ProductStatus status) {
     case ProductStatus.draft:
       return 'Draft';
   }
-}
-
-String _productPriceHeadline(ProductItem product) {
-  if (product.availableForRetail &&
-      product.availableForWholesale &&
-      product.retailPrice > 0 &&
-      product.wholesalePrice > 0) {
-    return '${formatCurrency(product.retailPrice)} / ${formatCurrency(product.wholesalePrice)}';
-  }
-  return formatCurrency(product.displayPrice);
-}
-
-String _productModeSummary(ProductItem product) {
-  if (product.availableForRetail && product.availableForWholesale) {
-    return 'Retail + Wholesale • Min wholesale ${product.wholesaleMinQty}';
-  }
-  if (product.availableForWholesale) {
-    return 'Wholesale only • Min ${product.wholesaleMinQty} units';
-  }
-  return 'Retail only';
 }
 
 class _OrderDetailSheet extends StatelessWidget {
@@ -2373,17 +2653,33 @@ class _OrderDetailSheet extends StatelessWidget {
                   width: double.infinity,
                   child: OutlinedButton.icon(
                     onPressed: () {
+                      final chat = context
+                          .read<ChatInboxProvider>()
+                          .conversationForOrder(
+                            order.orderDocumentId,
+                            buyerId: order.buyer.userId.trim(),
+                          );
                       Navigator.of(context).push(
                         MaterialPageRoute(
                           builder: (_) => SellerOrderChatScreen(
                             order: order,
                             seller: sellerProfile,
+                            conversationId: chat?.id ?? '',
                           ),
                         ),
                       );
                     },
                     icon: const Icon(Icons.message_outlined),
-                    label: const Text('Message buyer'),
+                    label: Builder(builder: (context) {
+                      final unread = context
+                          .watch<ChatInboxProvider>()
+                          .unreadForOrder(order.orderDocumentId);
+                      return Text(
+                        unread > 0
+                            ? 'Message buyer · $unread new'
+                            : 'Message buyer',
+                      );
+                    }),
                   ),
                 ),
               const SizedBox(height: 16),
@@ -3823,9 +4119,15 @@ class _AccountHeader extends StatelessWidget {
                     ),
                   ),
                   Expanded(
-                    child: Builder(
-                      builder: (context) {
-                        final rating =
+                    // Buyers rate the store when an order arrives; those
+                    // reviews are the rating. Product ratings are the
+                    // fallback until they load.
+                    child: FutureBuilder<StoreReviewSummary>(
+                      future: loadStoreReviewSummary(
+                        profile?.productSellerIds ?? const [],
+                      ),
+                      builder: (context, snapshot) {
+                        final rating = snapshot.data?.average ??
                             context.watch<ProductProvider>().averageRating;
                         return _ProfileStat(
                           label: 'Rating',
@@ -4241,7 +4543,11 @@ class _SettingsScreen extends StatelessWidget {
                   subtitle: notifications.unreadCount == 0
                       ? 'No unread alerts'
                       : '${notifications.unreadCount} unread alerts',
-                  onTap: notifications.markAllAsRead,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const SellerNotificationsScreen(),
+                    ),
+                  ),
                 ),
                 _SettingsTile(
                   icon: Icons.language_outlined,

@@ -1,10 +1,14 @@
 import 'package:equatable/equatable.dart';
 import 'package:uuid/uuid.dart';
 
-enum NotificationType { order, payment, review, report, system }
+enum NotificationType { order, payment, message, review, report, system }
 
 extension NotificationTypeParser on NotificationType {
   static NotificationType fromString(String? raw) {
+    // The backend calls buyer chat pushes `chat`.
+    if ((raw ?? '').trim().toLowerCase() == 'chat') {
+      return NotificationType.message;
+    }
     return NotificationType.values.firstWhere(
       (element) => element.name == raw,
       orElse: () => NotificationType.system,
@@ -24,6 +28,10 @@ class AppNotification extends Equatable {
   final String action;
   final bool read;
 
+  /// The buyer chat a message push belongs to.
+  final String conversationId;
+  final String orderNumber;
+
   const AppNotification({
     required this.id,
     required this.type,
@@ -35,7 +43,14 @@ class AppNotification extends Equatable {
     this.targetTab,
     this.action = '',
     this.read = false,
+    this.conversationId = '',
+    this.orderNumber = '',
   });
+
+  bool get isChat =>
+      type == NotificationType.message ||
+      action == 'new_message' ||
+      conversationId.isNotEmpty;
 
   bool get hasNavigationTarget =>
       targetTab != null || orderId.isNotEmpty || orderDocumentId.isNotEmpty;
@@ -51,6 +66,8 @@ class AppNotification extends Equatable {
     int? targetTab,
     String? action,
     bool? read,
+    String? conversationId,
+    String? orderNumber,
   }) {
     return AppNotification(
       id: id ?? this.id,
@@ -63,6 +80,8 @@ class AppNotification extends Equatable {
       targetTab: targetTab ?? this.targetTab,
       action: action ?? this.action,
       read: read ?? this.read,
+      conversationId: conversationId ?? this.conversationId,
+      orderNumber: orderNumber ?? this.orderNumber,
     );
   }
 
@@ -77,6 +96,8 @@ class AppNotification extends Equatable {
         'targetTab': targetTab,
         'action': action,
         'read': read,
+        'conversationId': conversationId,
+        'orderNumber': orderNumber,
       };
 
   factory AppNotification.fromJson(Map<String, dynamic> json) {
@@ -92,6 +113,8 @@ class AppNotification extends Equatable {
       targetTab: json['targetTab'] as int?,
       action: json['action'] as String? ?? '',
       read: json['read'] as bool? ?? false,
+      conversationId: json['conversationId'] as String? ?? '',
+      orderNumber: json['orderNumber'] as String? ?? '',
     );
   }
 
@@ -117,5 +140,7 @@ class AppNotification extends Equatable {
         targetTab,
         action,
         read,
+        conversationId,
+        orderNumber,
       ];
 }
