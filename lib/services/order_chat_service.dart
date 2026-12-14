@@ -1,7 +1,12 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
 import '../model/chat_message.dart';
+import '../model/order_chat_summary.dart';
 import '../model/order_item.dart';
 import '../model/seller_profile.dart';
 
@@ -11,12 +16,22 @@ import '../model/seller_profile.dart';
 /// `enrichConversationParticipants` Cloud Function adds it to threads the
 /// buyer opened first.
 class OrderChatService {
-  OrderChatService({FirebaseFirestore? firestore, FirebaseAuth? auth})
-      : _firestore = firestore ?? FirebaseFirestore.instance,
-        _auth = auth ?? FirebaseAuth.instance;
+  OrderChatService({
+    FirebaseFirestore? firestore,
+    FirebaseAuth? auth,
+    FirebaseFunctions? functions,
+  })  : _firestore = firestore ?? FirebaseFirestore.instance,
+        _auth = auth ?? FirebaseAuth.instance,
+        _functionsOverride = functions;
 
   final FirebaseFirestore _firestore;
   final FirebaseAuth _auth;
+  final FirebaseFunctions? _functionsOverride;
+  FirebaseFunctions get _functions =>
+      _functionsOverride ?? FirebaseFunctions.instance;
+
+  /// The backend refuses photos over 2 MB (functions saveUploadedImage).
+  static const int maxImageBytes = 2 * 1024 * 1024;
 
   String _safeSegment(String value, String fallback) {
     final normalized = value.trim();
@@ -51,9 +66,49 @@ class OrderChatService {
         .map(
           (snapshot) => snapshot.docs
               .map(ChatMessage.fromFirestore)
-              .where((message) => message.text.trim().isNotEmpty)
+              .where((message) => message.hasContent)
               .toList(growable: false),
         );
+  }
+
+  /// The order card the backend keeps on the conversation. Emits null until
+  /// the conversation exists and the backend has filled it in.
+  Stream<OrderChatSummary?> watchOrderSummary(String conversationId) {
+    return conversationRef(conversationId).snapshots().map(
+          (snapshot) => OrderChatSummary.fromConversation(snapshot.data()),
+        );
+  }
+
+  /// Clears the store's unread counter. Only touches that field, and only
+  /// when the conversation already exists (creating it needs the full
+  /// participant list, which ensureConversation writes).
+  Future<void> markReadBySeller(String conversationId) async {
+    try {
+      await conversationRef(conversationId).update({'sellerUnreadCount': 0});
+    } catch (_) {
+      // No conversation yet, or offline: nothing to clear.
+    }
+  }
+
+  /// Sends a photo (JPEG/PNG/WebP bytes) with an optional caption. The
+  /// backend stores the file and posts the message.
+  Future<void> sendSellerImage({
+    required SellerOrder order,
+    required SellerProfile seller,
+    required Uint8List bytes,
+    String caption = '',
+  }) async {
+    if (bytes.isEmpty) return;
+    if (bytes.length > maxImageBytes) {
+      throw StateError('The photo is too large. Choose a smaller photo.');
+    }
+    final conversationId =
+        await ensureConversation(order: order, seller: seller);
+    await _functions.httpsCallable('sendChatImage').call<dynamic>({
+      'conversationId': conversationId,
+      'image': base64Encode(bytes),
+      'caption': caption.trim(),
+    });
   }
 
   String _sellerIdFor(SellerOrder order, SellerProfile seller) {

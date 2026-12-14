@@ -122,6 +122,9 @@ class PushNotificationService {
         importance: Importance.high,
         priority: Priority.high,
         category: AndroidNotificationCategory.status,
+        // Show the whole message, not one cut-off line: order and reminder
+        // texts are often two sentences.
+        styleInformation: BigTextStyleInformation(body, contentTitle: title),
       ),
       iOS: const DarwinNotificationDetails(),
     );
@@ -199,6 +202,9 @@ int? resolveNotificationTargetTab(Map<String, dynamic> data) {
     // whether it is now accepted or cancelled.
     case 'item_change_accepted':
     case 'item_change_declined':
+    // "Accept this order before it is cancelled": the order is on the
+    // Orders tab, and home.dart opens its sheet.
+    case 'accept_reminder':
       return 1;
     case 'order_reviewed':
       return 3;
